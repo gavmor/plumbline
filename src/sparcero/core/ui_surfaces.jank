@@ -186,8 +186,26 @@
 (def stop-eval-options       ["Intraday H/L" "EOD Close"])
 (def sizing-kind-options     ["Fixed %" "Risk % (1R)"])
 (def eod-flat-options        ["None" "XETR" "XLON" "XPAR" "XAMS" "XMIL" "XMAD" "XSWX" "IEX"])
-(def bt-lower-view-options   ["Drawdown" "Exit Audit" "Trade Log" "Stop Ablation"])
+(def bt-lower-view-options
+  ["Drawdown" "Exit Audit" "Trade Log" "Stop Ablation" "Excursion & Sweep" "Trade Replay"])
 (def bt-trade-filter-options ["All" "Gaps" "Worst R"])
+(def bt-excursion-subview-options ["MAE Scatter" "MFE Giveback" "Stop Sweep" "E-Ratio"])
+(def bt-leak-reel-options ["All" "Worst MAE" "Round-Trippers" "Stopped-Then-Ran" "Ambiguous"])
+
+(defn label->leak-reel-key [lbl]
+  (case lbl
+    "Worst MAE"        :worst-mae
+    "Round-Trippers"   :round-trippers
+    "Stopped-Then-Ran" :stopped-then-ran
+    "Ambiguous"        :ambiguous
+    :all))
+
+(defn inspect-trade-descriptor
+  "Pure `kit.ui-facade` benign action descriptor for a Trade Log row's 1-click Inspect button."
+  [trade-idx]
+  (facade/benign (keyword (str "bt-inspect-" (long trade-idx)))
+                 (str "Inspect #" (inc (long trade-idx)))
+                 {:type :studio/inspect-trade :trade-idx (long trade-idx)}))
 
 (defn studio-state->risk-map
   "Pure 1:1 projection from Studio Risk Core controls into canonical `:risk` EDN."
@@ -280,6 +298,8 @@
         eod-cur   (safe-selected eod-flat-options (or (:risk-eod-flat st) "None"))
         lv-cur    (safe-selected bt-lower-view-options (or (:bt-lower-view st) "Drawdown"))
         tf-cur    (safe-selected bt-trade-filter-options (or (:bt-trade-filter st) "All"))
+        esv-cur   (safe-selected bt-excursion-subview-options (or (:bt-excursion-subview st) "MAE Scatter"))
+        lr-cur    (safe-selected bt-leak-reel-options (or (:bt-leak-filter st) "All"))
         save-desc (if has-bt?
                     (facade/benign :bt-save-edn "Save Result EDN"
                                    {:type :studio/save-result-edn})
@@ -367,6 +387,24 @@
                                        {:type :studio/select-lower-view})
                      (facade/selection :bt-trade-filter "Trade Filter" bt-trade-filter-options tf-cur
                                        {:type :studio/select-trade-filter})
+                     (facade/selection :bt-excursion-subview "Sub-View" bt-excursion-subview-options esv-cur
+                                       {:type :studio/select-excursion-subview})
+                     (facade/bounded-numeric :bt-mae-sweep-k "Sweep k"
+                                             (clamp-num (or (:bt-mae-sweep-k st) 1.5) 0.25 4.0)
+                                             0.25 4.0 {:type :studio/set-mae-sweep-k})
+                     (facade/benign :bt-verify-stop "Verify Stop"
+                                    {:type :studio/verify-stop})
+                     (facade/selection :bt-leak-filter "Leak Reel" bt-leak-reel-options lr-cur
+                                       {:type :studio/select-leak-filter})
+                     (facade/benign :bt-replay-prev "< Prev"
+                                    {:type :studio/replay-prev})
+                     (facade/benign :bt-replay-next "Next >"
+                                    {:type :studio/replay-next})
+                     (facade/bounded-numeric :bt-replay-pad "Pad"
+                                             (clamp-num (or (:bt-replay-pad st) 10.0) 0.0 40.0)
+                                             0.0 40.0 {:type :studio/set-replay-pad})
+                     (facade/toggle :bt-replay-show-k "Show k ATR" (boolean (if (contains? st :bt-replay-show-k?) (:bt-replay-show-k? st) true))
+                                    {:type :studio/toggle :key :bt-replay-show-k?})
                      (facade/text-input :bt-local-path "CSV / JSONL Path"
                                         (or (:local-file-path st) "")
                                         {:type :studio/set-local-path})

@@ -12,19 +12,17 @@ Each gap records: (1) timestamped/attributed evidence, (2) current app state ver
 - **Recurrence / Priority:** Recurring across intraday & daily systems — **P0 (Closed in Wave 1)**.
 - **Scenario:** `pod/bst-ep037-next-bar-open-no-lookahead` (now `:representable`, asserting `104.0` bar-1 open fill)
 
-### Gap 2 — Per-trade MAE, MFE & ATR normalization
+### Gap 2 — Per-trade MAE, MFE & ATR normalization — **[CLOSED in Wave 4 (`O7`)]**
 - **Evidence:** *Line Your Own Pockets* E103 (`03:53–06:33`): Dave Mabe & Michael Nauss define MAE/MFE using a literal `$10` entry → `$9` trough → `$12` peak → `$11` exit example, and emphasize normalizing excursions by `ATR` (`15:10–16:33`: *"ATR is probably the most important indicator ... as soon as you get into equities, the dollar amount doesn't normalize things"*).
-- **Current state:** [`indicator-xf`](../src/sparcero/core/backtest.jank) computes only `:sma-fast`, `:sma-slow`, `:ema-fast`, `:ema-slow`, `:vwap` (no `ATR`). Closed trade maps contain only `{:t-sec :side :qty :price :fx :pnl}` — no `:mae`, `:mfe`, or `:atr-at-entry`.
-- **Proposed change:** Add `running-atr-xf` to `indicator-xf`. While a position is open in `step-bar`, track min `:l` and max `:h` since entry; on close attach `:mae`, `:mfe`, `:mae-atr`, `:mfe-atr`, `:atr-at-entry`, and `:path-efficiency`. Add MAE vs. MFE scatter plot to Studio Backtest.
-- **Recurrence / Priority:** Core to E103, E46, E115, E116 — **P0 (Build 2)**.
-- **Scenario:** `pod/lyop-e103-mae-mfe-and-atr-normalization`
+- **Resolution:** [`phase-bar-exposure`](../src/sparcero/core/backtest.jank) + [`finalize-trade-excursion`](../src/sparcero/core/backtest.jank) track causal per-trade `:min-px`, `:max-px`, positive `:mae-pct` / `:mfe-pct`, `:exit-eff`, and atomic optional `:atr-excursion` (`:entry-atr` frozen from `:prev-atr`, `:mae-atr`, `:mfe-atr`, `:giveback-atr`) / `:r-excursion` sub-maps folded through strictly associative [`excursion-monoid`](../src/sparcero/core/backtest.jank) (Laws #7–#10).
+- **Recurrence / Priority:** Core to E103, E46, E115, E116 — **P0 (Closed in Wave 4)**.
+- **Scenario:** `pod/lyop-e103-mae-mfe-and-atr-normalization` (now `:representable`)
 
-### Gap 3 — MAE/MFE timestamps & two-pass ordering guard
+### Gap 3 — MAE/MFE timestamps & two-pass ordering guard — **[CLOSED in Wave 4 (`O7`)]**
 - **Evidence:** *Line Your Own Pockets* E103 (`36:47–39:16`): Dave warns that scalar `MAE` and `MFE` have no time component, so optimizing both stop (from MAE) and profit target (from MFE) in one pass is invalid because you don't know which occurred first. You must either pick stop first then re-run for target, or record excursion timestamps/windows (`40:27–41:55` windowed MAE/MFE for scale-in).
-- **Current state:** No excursion timestamps (`:mae-t-sec`, `:mfe-t-sec`) or windowed excursion columns exist on trades.
-- **Proposed change:** Record `:mae-t-sec`, `:mfe-t-sec`, and `:bars-to-mae` / `:bars-to-mfe` alongside `:mae`/`:mfe`, plus optional `:scale-in-window-bars` early excursion metrics. Enforce two-pass workflow or timestamp ordering in stop/target analyzer UI.
-- **Recurrence / Priority:** E103 (`36:47`, `40:27`) — **P1 (Build 2)**.
-- **Scenario:** `pod/lyop-e103-excursion-timestamps-ordering`
+- **Resolution:** Closed trades record deterministic earliest-extremum `:mae-bar-idx`, `:mfe-bar-idx`, `:mae-t-sec`, `:mfe-t-sec`, and `:excursion-order` (`:mae-first | :mfe-first | :same-bar-ambig`, Law #8); [`mae-stop-sweep`](../src/sparcero/core/experiment.jank) enforces the E103 Two-Pass Guard (blocking single-pass joint stop+target sweeps), paired with [`verify-mae-stop-k`](../src/sparcero/core/experiment.jank) ("Shortcut-vs-Reality Diff") delegating to stateful `:intraday-hl` stop-first `run-sweep`. Early-window scale-in matrix deferred to `O7.5`.
+- **Recurrence / Priority:** E103 (`36:47`, `40:27`) — **P1 (Closed in Wave 4)**.
+- **Scenario:** `pod/lyop-e103-excursion-timestamps-ordering` (now `:representable`)
 
 ### Gap 4 — Stop-loss & profit-target orders (intraday touch vs. EOD-close eval) — **[CLOSED in Wave 3 (`O6`)]**
 - **Evidence:** *Line Your Own Pockets* E103 (`07:47–10:35`, `22:35–25:42`) & E74 (`35:33`); *Better System Trader* Ep. 037 (Cesar Alvarez): comparing no-stop baseline (164R) vs. 10% intraday stop (609R) vs. 2.5 ATR EOD-close stop (776R, +30% over intraday) vs. trailing ATR (~200–250R) vs. max-loss + 4:1–5:1 target (626R).
@@ -50,12 +48,11 @@ Each gap records: (1) timestamped/attributed evidence, (2) current app state ver
 - **Recurrence / Priority:** E103, E52, E111, Ep. 012 — **P0 (Closed in Wave 3)**.
 - **Scenario:** `pod/lyop-e103-naked-signal-timed-eod-exit` (now `:representable`)
 
-### Gap 8 — Single-pass MAE stop-sweep report ("4-chart shortcut")
+### Gap 8 — Single-pass MAE stop-sweep report ("4-chart shortcut") — **[CLOSED in Wave 4 (`O7`)]**
 - **Evidence:** *Line Your Own Pockets* E103 (`22:35–24:53`): Dave's cruncher runs ONE naked backtest and sweeps simulated stop thresholds over trade `MAE` to plot Total Profit, % Stopped Out, and Win Rate vs. stop distance — avoiding 25 separate backtests while flagging ultra-tight stops (`24:53–25:42` Michael's 5¢ slippage warning).
-- **Current state:** [`run-hypothesis`](../src/sparcero/core/experiment.jank) has no post-run MAE stop-sweep projection.
-- **Proposed change:** Add pure `mae-stop-sweep` analyzer over closed trades (with `:mae` + `:atr-at-entry`) outputting `[{:stop-atr ... :total-pnl ... :stopped-pct ... :win-rate-pct ...}]` for an ImPlot multi-curve panel.
-- **Recurrence / Priority:** E103 (`07:02`, `22:35`) — **P1 (Build 2)**.
-- **Scenario:** `pod/lyop-e103-mae-stop-sweep-shortcut`
+- **Resolution:** [`mae-stop-sweep`](../src/sparcero/core/experiment.jank) sweeps unit-tagged `[[:atr k] ...]` grids in O(`T * |K|`) with `< 0.50 ATR` `:slippage-distorted?` flags, neighborhood plateau stability detection, monotonic Law #11, and 1-click [`verify-mae-stop-k`](../src/sparcero/core/experiment.jank) Shortcut-vs-Reality Diff, paired with pure [`excursion-views`](../src/sparcero/core/excursion_views.jank) and zero-FFI Studio `Excursion & Sweep` / `Trade Replay` lower views + CLI `--mae-sweep` / `--verify-stop-k` / `--e-ratio-horizons` / `--fragility-audit`.
+- **Recurrence / Priority:** E103 (`07:02`, `22:35`) — **P1 (Closed in Wave 4)**.
+- **Scenario:** `pod/lyop-e103-mae-stop-sweep-shortcut` (now `:representable`)
 
 ### Gap 9 — Risk-adjusted & psychological KPIs (MAR, Profit Factor, Van Tharp R, Loss Streak, Time Underwater) — **[CLOSED in Wave 3 (`O6`)]**
 - **Evidence:** *Line Your Own Pockets* E103 (`26:55` Michael: MAR = `CAGR / Max DD`; `39:16–40:16` Michael: **time underwater / drawdown duration**); *Better System Trader* Ep. 037 (Alvarez: `Total R`, `Avg R`, expectancy), Ep. 060 (Pardo: payoff ratio over win rate), Davey (*6 Ways*: max consecutive losing trades).

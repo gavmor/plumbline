@@ -39,9 +39,9 @@
     (println "==> acceptance scenario catalog (kit.scenarios)")
     (doseq [[sname ok?] (sc/run-catalog)]
       (check! (str "scenario: " sname) true ok?))
-    (check! "podcast workflow recorded gaps count (Gaps #1,#4,#5,#6,#7,#9 closed in Waves 1 & 3)" 13 (count (sc/recorded-gaps)))
-    (check! "podcast remaining gaps numbered [2 3 8 10..19]"
-            [2 3 8 10 11 12 13 14 15 16 17 18 19]
+    (check! "podcast workflow recorded gaps count (Gaps #1-#9 closed in Waves 1, 3 & 4)" 10 (count (sc/recorded-gaps)))
+    (check! "podcast remaining gaps numbered [10..19]"
+            [10 11 12 13 14 15 16 17 18 19]
             (mapv :id (sc/recorded-gaps)))
     (println (str "\nTotal: " @passed " passed, " @failed " failed"))
     (when (pos? @failed)
