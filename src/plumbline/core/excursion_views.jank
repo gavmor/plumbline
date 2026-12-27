@@ -1,0 +1,236 @@
+(ns plumbline.core.excursion-views
+  (:require [plumbline.core.experiment :as exp]
+            [plumbline.core.model :as m]
+            [plumbline.core.result :as r]))
+
+;; Pure EDN plot projections for Wave 4 (O7) (ADR Section 2.4).
+;; Zero ImGui, zero ImPlot C++ FFI: every scatter, stop-sweep, E-Ratio,
+;; Leak Reel filter, Normal Heat Envelope, and Trade Replay geometry is
+;; computed here as plain EDN data and unit-tested directly in host jank.
+;; `plumbline.studio` acts strictly as the thin boundary translator feeding
+;; these structures into `plot_bridge.hpp`.
+
+(def leak-reel-filters
+  [:all :worst-mae :round-trippers :stopped-then-ran :ambiguous])
+
+(defn filter-leak-reel
+  "Pure Leak Reel selector (E12): returns ordered forensic trade maps for `filter-key`."
+  [forensic-trades filter-key]
+  (let [trades (vec (or forensic-trades []))]
+    (case filter-key
+      :worst-mae
+      (->> trades
+           (sort-by (fn [t]
+                      (- (double (or (get-in t [:atr-excursion :mae-atr])
+                                     (:mae-pct t)
+                                     0.0)))))
+           vec)
+
+      :round-trippers
+      (->> trades
+           (filter :round-tripper?)
+           (sort-by (fn [t]
+                      (- (double (or (get-in t [:atr-excursion :giveback-atr]) 0.0)))))
+           vec)
+
+      :stopped-then-ran
+      (->> trades
+           (filter :stopped-then-ran?)
+           (sort-by (fn [t]
+                      (- (double (or (:post-exit-mfe-atr t) 0.0)))))
+           vec)
+
+      :ambiguous
+      (->> trades
+           (filter #(= :same-bar-ambig (:excursion-order %)))
+           vec)
+
+      ;; :all (chronological)
+      trades)))
+
+(defn mae-scatter-view
+  "Pure Sweeney Winner/Loser MAE scatter projection (E9).
+   X = positive MAE (ATR), Y = realized R (or gross-pnl-atr when unstopped)."
+  [forensic-trades excursion-summary stop-spec active-stop-atr]
+  (let [valid  (filter #(some? (:atr-excursion %)) (or forensic-trades []))
+        pts    (mapv (fn [t]
+                       (let [x    (double (get-in t [:atr-excursion :mae-atr]))
+                             y    (double (or (:realized-r t)
+                                              (get-in t [:atr-excursion :gross-pnl-atr])
+                                              0.0))
+                             amb? (= :same-bar-ambig (:excursion-order t))
+                             win? (pos? (double (or (:pnl t) 0.0)))]
+                         {:x x :y y :amb? amb? :win? win? :trade-idx (:trade-idx t)}))
+                     valid)
+        winners   (mapv (fn [{:keys [x y]}] [x y]) (filter #(and (:win? %) (not (:amb? %))) pts))
+        losers    (mapv (fn [{:keys [x y]}] [x y]) (filter #(and (not (:win? %)) (not (:amb? %))) pts))
+        ambiguous (mapv (fn [{:keys [x y]}] [x y]) (filter :amb? pts))
+        max-x     (reduce max 1.0 (map :x pts))
+        link-k    (when (and (vector? stop-spec) (= :atr (first stop-spec))
+                             (number? (second stop-spec)) (pos? (double (second stop-spec))))
+                    (double (second stop-spec)))
+        p90       (:winner-mae-p90 excursion-summary)
+        vlines    (cond-> []
+                    (and (some? active-stop-atr) (pos? (double active-stop-atr)))
+                    (conj {:x (double active-stop-atr) :label "Active Stop" :kind :active-stop})
+
+                    link-k
+                    (conj {:x link-k :label (format "Sweep k={:.2f}" link-k) :kind :linked-k})
+
+                    (and (some? p90) (pos? (double p90)))
+                    (conj {:x (double p90) :label "Win p90 MAE" :kind :winner-p90}))]
+    {:winners   winners
+     :losers    losers
+     :ambiguous ambiguous
+     :zero-line [[0.0 0.0] [(max max-x (double (or link-k 0.0)) (double (or p90 0.0))) 0.0]]
+     :vlines    vlines}))
+
+(defn mfe-giveback-view
+  "Pure MFE vs. Realized Return (ATR) scatter with y = x 100% capture diagonal (E9)."
+  [forensic-trades]
+  (let [valid  (filter #(some? (:atr-excursion %)) (or forensic-trades []))
+        pts    (mapv (fn [t]
+                       (let [x   (double (get-in t [:atr-excursion :mfe-atr]))
+                             y   (double (or (get-in t [:atr-excursion :gross-pnl-atr]) 0.0))
+                             rt? (boolean (:round-tripper? t))
+                             w?  (pos? (double (or (:pnl t) 0.0)))]
+                         {:x x :y y :rt? rt? :win? w?}))
+                     valid)
+        max-mfe (reduce max 1.0 (map :x pts))]
+    {:winners          (mapv (fn [{:keys [x y]}] [x y]) (filter #(and (:win? %) (not (:rt? %))) pts))
+     :round-trippers   (mapv (fn [{:keys [x y]}] [x y]) (filter :rt? pts))
+     :others           (mapv (fn [{:keys [x y]}] [x y]) (filter #(and (not (:win? %)) (not (:rt? %))) pts))
+     :capture-diagonal {:x0 0.0 :y0 0.0 :x1 max-mfe :y1 max-mfe}}))
+
+(defn mae-sweep-view
+  "Pure Single-Pass MAE Stop-Sweep + Shortcut-vs-Reality Verified Point projection (E5 + E6)."
+  [sweep-res verified-res stop-spec]
+  (let [rows      (vec (or (:rows sweep-res) []))
+        exp-line  (vec (keep (fn [{:keys [k expectancy-atr]}]
+                               (when (some? expectancy-atr) [(double k) (double expectancy-atr)]))
+                             rows))
+        stop-bars (mapv (fn [{:keys [k pct-stopped]}] [(double k) (double pct-stopped)]) rows)
+        link-k    (when (and (vector? stop-spec) (= :atr (first stop-spec))
+                             (number? (second stop-spec)) (pos? (double (second stop-spec))))
+                    (double (second stop-spec)))
+        vlines    (cond-> [{:x 0.50 :label "Slip Floor 0.5" :kind :slippage-floor}]
+                    link-k
+                    (conj {:x link-k :label (format "k={:.2f} ATR" link-k) :kind :linked-k}))
+        ver-pt    (when (and verified-res
+                             (some? (get-in verified-res [:verified :expectancy-atr]))
+                             (vector? (:stop-spec verified-res)))
+                    {:x      (double (second (:stop-spec verified-res)))
+                     :y      (double (get-in verified-res [:verified :expectancy-atr]))
+                     :proj-y (get-in verified-res [:projected :expectancy-atr])
+                     :delta  (:delta-expectancy-atr verified-res)})]
+    {:expectancy-line  exp-line
+     :pct-stopped-bars stop-bars
+     :vlines           vlines
+     :verified-point   ver-pt
+     :plateau          {:lo            (:plateau-lo sweep-res)
+                        :hi            (:plateau-hi sweep-res)
+                        :best-stable-k (:best-stable-k sweep-res)}
+     :low-n-warning?   (boolean (:low-n-warning? sweep-res))
+     :critical-n?      (boolean (:critical-n? sweep-res))}))
+
+(defn e-ratio-view
+  "Pure Volatility-Normalized Entry E-Ratio(h) curve vs. 1.0 random baseline (E7)."
+  [e-ratio-res]
+  (let [rows    (vec (or (:rows e-ratio-res) []))
+        bars    (vec (keep (fn [{:keys [h e-ratio]}]
+                             (when (some? e-ratio) [(double h) (double e-ratio)]))
+                           rows))
+        h-min   (if (seq rows) (double (:h (first rows))) 1.0)
+        h-max   (if (seq rows) (double (:h (last rows))) 20.0)
+        first-r (first rows)]
+    {:bars           bars
+     :baseline-line  [[(max 0.0 (- h-min 0.5)) 1.0] [(+ h-max 0.5) 1.0]]
+     :rows           rows
+     :low-n-warning? (boolean (:low-n-warning? first-r))
+     :critical-n?    (boolean (:critical-n? first-r))}))
+
+(defn trade-replay-view
+  "Pure windowed Trade-on-Chart projection (O7 ADR 2.4 / Gap #8, zero C++ FFI).
+   Slices `candles` via O(1) `subvec` `[max(0, entry - pad) .. min(N-1, exit + pad)]`
+   and emits plain EDN markers, segments (Entry, Stop, Target, p90 Heat Envelope,
+   linked `[:atr k]` stop line, MFE->Exit Giveback Zone), vlines, and anatomy."
+  [candle-series forensic-trade excursion-summary
+   {:keys [pad stop-spec show-k-line?]
+    :or   {pad 10 show-k-line? true}}]
+  (let [val-opts (cond-> {:pad pad}
+                   (some? stop-spec) (assoc :stop-spec stop-spec))]
+    (r/rbind
+     (exp/validate-o7-inputs val-opts)
+     (fn [_]
+       (if (nil? forensic-trade)
+         (r/err :missing-trade :trade "No trade selected for Trade Replay")
+         (let [candles  (m/series-candles candle-series)
+               n-bars   (count candles)
+               en-idx   (long (or (:entry-bar-idx forensic-trade) 0))
+               ex-idx   (long (or (:exit-bar-idx forensic-trade) en-idx))
+               lo-idx   (max 0 (- en-idx (long pad)))
+               hi-idx   (min (dec n-bars) (+ ex-idx (long pad)))
+               slice    (if (and (pos? n-bars) (<= lo-idx hi-idx))
+                          (subvec candles lo-idx (inc hi-idx))
+                          [])
+               short?   (= :short (:direction forensic-trade))
+               en-t     (double (or (:entry-t-sec forensic-trade)
+                                    (:t-sec (nth candles (min (dec n-bars) (max 0 en-idx))))))
+               ex-t     (double (or (:t-sec forensic-trade)
+                                    (:t-sec (nth candles (min (dec n-bars) (max 0 ex-idx))))))
+               en-px    (double (or (:entry-px forensic-trade) (:entry-price forensic-trade) 0.0))
+               ex-px    (double (or (:exec-exit-px forensic-trade) (:price forensic-trade) en-px))
+               mae-t    (double (or (:mae-t-sec forensic-trade) en-t))
+               mfe-t    (double (or (:mfe-t-sec forensic-trade) en-t))
+               mae-px   (double (if short? (:max-px forensic-trade) (:min-px forensic-trade)))
+               mfe-px   (double (if short? (:min-px forensic-trade) (:max-px forensic-trade)))
+               ea       (get-in forensic-trade [:atr-excursion :entry-atr])
+               p90      (:winner-mae-p90 excursion-summary)
+               p90-px   (when (and ea p90 (pos? (double ea)))
+                          (if short?
+                            (+ en-px (* (double p90) (double ea)))
+                            (- en-px (* (double p90) (double ea)))))
+               link-k   (when (and show-k-line? stop-spec) (double (second stop-spec)))
+               k-px     (when (and link-k ea (pos? (double ea)))
+                          (if short?
+                            (+ en-px (* link-k (double ea)))
+                            (- en-px (* link-k (double ea)))))
+               stop-px  (:stop-px forensic-trade)
+               tgt-px   (:target-px forensic-trade)
+               has-gb?  (if short? (< mfe-px ex-px) (> mfe-px ex-px))
+               seg-x1   (max ex-t (+ en-t 1.0))
+               segments (cond-> {:entry [en-t en-px seg-x1 en-px]}
+                          stop-px (assoc :stop [en-t (double stop-px) seg-x1 (double stop-px)])
+                          tgt-px  (assoc :target [en-t (double tgt-px) seg-x1 (double tgt-px)])
+                          p90-px  (assoc :p90-heat-envelope [en-t p90-px seg-x1 p90-px])
+                          k-px    (assoc :linked-k-stop [en-t k-px seg-x1 k-px])
+                          has-gb? (assoc :giveback-zone [mfe-t mfe-px ex-t ex-px]))
+               markers  {:entry {:x en-t  :y en-px}
+                         :exit  {:x ex-t  :y ex-px}
+                         :mae   {:x mae-t :y mae-px}
+                         :mfe   {:x mfe-t :y mfe-px}}
+               vlines   [{:x en-t  :label "Entry" :kind :entry}
+                         {:x ex-t  :label "Exit"  :kind :exit}
+                         {:x mae-t :label "MAE"   :kind :mae}
+                         {:x mfe-t :label "MFE"   :kind :mfe}]
+               anatomy  {:trade-idx         (:trade-idx forensic-trade)
+                         :direction         (or (:direction forensic-trade) :long)
+                         :entry-px          en-px
+                         :exec-exit-px      ex-px
+                         :entry-atr         ea
+                         :mae-atr           (get-in forensic-trade [:atr-excursion :mae-atr])
+                         :mfe-atr           (get-in forensic-trade [:atr-excursion :mfe-atr])
+                         :giveback-atr      (get-in forensic-trade [:atr-excursion :giveback-atr])
+                         :exit-eff          (:exit-eff forensic-trade)
+                         :realized-r        (:realized-r forensic-trade)
+                         :exit-reason       (:exit-reason forensic-trade)
+                         :excursion-order   (:excursion-order forensic-trade)
+                         :round-tripper?    (boolean (:round-tripper? forensic-trade))
+                         :stopped-then-ran? (boolean (:stopped-then-ran? forensic-trade))
+                         :post-exit-mfe-atr (:post-exit-mfe-atr forensic-trade)}]
+           (r/ok {:window    {:lo-idx lo-idx :hi-idx hi-idx :count (count slice)}
+                  :ohlc-bars slice
+                  :markers   markers
+                  :segments  segments
+                  :vlines    vlines
+                  :anatomy   anatomy})))))))

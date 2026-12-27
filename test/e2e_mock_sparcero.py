@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end integration test for sparcero-cli.com against a local mock Sparcero API.
+"""End-to-end integration test for plumbline-cli.com against a local mock Sparcero API.
 Verifies:
   1. Single-sourced kit.scenarios catalog (70/70 passed, 18 remaining gaps 2..19)
   2. Offline sample mode: resolve, prices, backtest --spec, grid sweep, export, BYO ingest
@@ -189,7 +189,7 @@ def run_cli(args, env=None):
 
 
 def main():
-    tmp = tempfile.mkdtemp(prefix="sparcero-e2e-")
+    tmp = tempfile.mkdtemp(prefix="plumbline-e2e-")
     srv = Server(("127.0.0.1", 0), MockSparcero)
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -459,7 +459,7 @@ def main():
 
         assert not AUTH_VIOLATIONS, f"Auth violations: {AUTH_VIOLATIONS}"
         print("ok   zero auth-isolation violations across all 4 Sparcero services")
-        print("ALL E2E SPARCERO CLI TESTS PASSED!")
+        print("ALL E2E PLUMBLINE CLI TESTS PASSED!")
     finally:
         srv.shutdown()
         srv.server_close()

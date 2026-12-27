@@ -1,12 +1,12 @@
-{:app/name "sparcero-workbench"
+{:app/name "plumbline"
  :kit/version "0.4.7"
  :binaries
- [{:name "sparcero-cli"
+ [{:name "plumbline-cli"
    :kind :console
-   :entry sparcero.cli
+   :entry plumbline.cli
    :capabilities #{:net/http :data/json}}
-  {:name "sparcero-studio"
+  {:name "plumbline-studio"
    :kind :gui
-   :entry sparcero.studio
+   :entry plumbline.studio
    :capabilities #{:ui/core :ui/plots :ui/nodes :net/http :data/json}}]
  :source-paths ["src"]}
