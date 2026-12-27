@@ -1,0 +1,222 @@
+(ns plumbline.core.wave5-scenarios
+  "Wave 5 (O8) acceptance scenario catalog (`wave5/o8-*`):
+   Verifies Walk-Forward Analysis (WFA + WFE + causal prefix invariance),
+   Parameter-Plateau Stability (Ehlers Median/Peak + Alvarez spike rejection),
+   Seeded Monte Carlo (determinism, Risk of Ruin, Safe-F, CAR-25),
+   Per-Bar State Signals & Period Regimes, Outlier-Removal Stress,
+   Applicative Boundary Validation, and Pure Validation View Projections."
+  (:include "cmath")
+  (:require [plumbline.core.backtest :as bt]
+            [plumbline.core.model :as m]
+            [plumbline.core.result :as r]
+            [plumbline.core.validation :as val]
+            [plumbline.core.validation-views :as vv]))
+
+(defn- multi-year-candles
+  "Deterministic 90-bar daily-ish series spanning 2024 and 2025 with clean swings."
+  []
+  (vec (for [i (range 90)
+             :let [t (+ 1719792000.0 (* (double i) 86400.0 3.0)) ;; spans 2024-07 .. 2025-04
+                   wave (* 8.0 (cpp/sin (* 0.35 (double i))))
+                   c    (+ 100.0 (* 0.15 (double i)) wave)
+                   o    (- c 0.4)
+                   h    (+ (max o c) 1.2)
+                   l    (- (min o c) 1.2)]]
+         {:t-sec t :o o :h h :l l :c c :v 10000.0 :currency :EUR :mic :XETR})))
+
+(defn- multi-trade-candles
+  "Deterministic 120-bar series generating multiple closed SMA crossover round-trips."
+  []
+  (vec (for [i (range 120)
+             :let [t (+ 1797900000.0 (* (double i) 300.0))
+                   c (+ 100.0 (* 7.0 (cpp/sin (* 0.28 (double i)))) (* 0.08 (double i)))
+                   o (- c 0.2)
+                   h (+ (max o c) 0.8)
+                   l (- (min o c) 0.8)]]
+         {:t-sec t :o o :h h :l l :c c :v 5000.0 :currency :EUR :mic :XETR})))
+
+(defn build-catalog
+  [{:keys [experiment]}]
+  [{:name    "wave5/o8-rolling-wfa-stitching-and-laws"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/set-candles :candles (multi-trade-candles)}
+              {:type :exp/set-strategy
+               :strategy {:name :sma-crossover :params {:fast-win [3 5] :slow-win [9 13]}}}
+              {:type :exp/set-walk-forward
+               :walk-forward {:is-bars 40 :oos-bars 20 :anchored? false :objective :total-return-pct}}
+              {:type :exp/run :include-curves? false}]
+    :expect  (fn [s]
+               (let [wfa (get-in s [:last-result :walk-forward])
+                     law (when wfa (val/check-o8-wfa-laws wfa))]
+                 (and (some? wfa)
+                      (= 4 (:fold-count wfa))
+                      (= 80 (count (:stitched-oos-curve wfa)))
+                      (:ok? law))))}
+
+   {:name    "wave5/o8-anchored-wfa-expands-is-window"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/set-candles :candles (multi-trade-candles)}
+              {:type :exp/set-strategy
+               :strategy {:name :sma-crossover :params {:fast-win [3 5] :slow-win [10 14]}}}
+              {:type :exp/set-walk-forward
+               :walk-forward {:is-bars 40 :oos-bars 20 :anchored? true :objective :total-return-pct}}
+              {:type :exp/run :include-curves? false}]
+    :expect  (fn [s]
+               (let [folds (get-in s [:last-result :walk-forward :folds])]
+                 (and (= 4 (count folds))
+                      (every? #(zero? (:is-start %)) folds)
+                      (= [40 60 80 100] (mapv :is-bars folds)))))}
+
+   {:name    "wave5/o8-wfa-causal-prefix-invariance"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/set-candles :candles (multi-trade-candles)}]
+    :expect  (fn [s]
+               ;; Mutating future bars >= 60 must NEVER alter fold 0's IS params or OOS return (Law #13)
+               (let [cs1   (:candles s)
+                     bars1 (m/series-candles cs1)
+                     bars2 (vec (map-indexed
+                                 (fn [i b]
+                                   (if (>= i 60)
+                                     (assoc b :o 250.0 :h 260.0 :l 240.0 :c 255.0)
+                                     b))
+                                 bars1))
+                     cs2   (second (m/->candle-series bars2 {}))
+                     spec  (assoc-in (:spec s) [:strategy]
+                                     {:name :sma-crossover :params {:fast-win [3 5] :slow-win [9 13]}})
+                     fx    (fn [_ _ _] 1.0)
+                     opts  {:is-bars 40 :oos-bars 20 :anchored? false :objective :total-return-pct}
+                     r1    (val/run-walk-forward spec cs1 fx opts)
+                     r2    (val/run-walk-forward spec cs2 fx opts)
+                     f0-1  (first (:folds (second r1)))
+                     f0-2  (first (:folds (second r2)))]
+                 (and (r/ok? r1) (r/ok? r2)
+                      (= (:chosen-params f0-1) (:chosen-params f0-2))
+                      (< (cpp/fabs (- (double (:oos-return-pct f0-1))
+                                      (double (:oos-return-pct f0-2))))
+                         1e-9))))}
+
+   {:name    "wave5/o8-plateau-rejects-isolated-spike"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}]
+    :expect  (fn [_]
+               ;; Lone positive spike (+25%) surrounded by negative neighbors (-5%) -> cliff, recommended nil
+               (let [runs (vec (for [f [4 6 8]
+                                     sl [12 16 20]]
+                                 {:params {:fast-win f :slow-win sl}
+                                  :score  (if (and (= f 6) (= sl 16)) 25.0 -5.0)}))
+                     plat (val/analyze-parameter-plateau runs)
+                     spike (first (filter #(= {:fast-win 6 :slow-win 16} (:params %)) (:cells plat)))]
+                 (and (= 0.0 (:median-to-peak-ratio plat))
+                      (= :cliff (:grid-grade plat))
+                      (= :cliff (:cell-class spike))
+                      (= 0.0 (:neighbor-stability spike))
+                      (nil? (:recommended-cell plat)))))}
+
+   {:name    "wave5/o8-plateau-prefers-broad-stability-over-spike"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}]
+    :expect  (fn [_]
+               ;; Broad plateau around (8, 16/20) beats brittle high peak at (4, 12) whose neighbors are weak
+               (let [grid {[4 12] 20.0 [4 16] 1.0  [4 20] 1.0
+                           [6 12] 1.0  [6 16] 14.0 [6 20] 14.0
+                           [8 12] 1.0  [8 16] 15.0 [8 20] 15.0}
+                     runs (vec (for [f [4 6 8] sl [12 16 20]]
+                                 {:params {:fast-win f :slow-win sl}
+                                  :score  (get grid [f sl])}))
+                     plat (val/analyze-parameter-plateau runs)]
+                 (and (= {:fast-win 4 :slow-win 12} (:params (:peak-cell plat)))
+                      (some? (:recommended-cell plat))
+                      (not= {:fast-win 4 :slow-win 12} (:params (:recommended-cell plat)))
+                      (>= (:median-to-peak-ratio plat) 0.50)
+                      (= :plateau (:grid-grade plat)))))}
+
+   {:name    "wave5/o8-monte-carlo-deterministic-and-safe-f-bounds"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}]
+    :expect  (fn [_]
+               (let [rets [0.04 -0.02 0.05 -0.03 0.03 -0.01 0.06 -0.025 0.02 -0.015
+                           0.045 -0.02 0.035 -0.025 0.05 -0.01 0.03 -0.02 0.04 -0.015]
+                     opts {:trials 300 :seed 777 :max-dd-limit-pct 15.0 :prob-limit-pct 5.0}
+                     r1   (val/run-monte-carlo rets 10000.0 opts)
+                     r2   (val/run-monte-carlo rets 10000.0 opts)
+                     mc   (second r1)
+                     law  (val/check-o8-mc-laws mc)]
+                 (and (r/ok? r1) (r/ok? r2)
+                      (= (second r1) (second r2))
+                      (:ok? law)
+                      (pos? (double (:safe-f mc)))
+                      (= 16 (count (:dd-histogram mc))))))}
+
+   {:name    "wave5/o8-monte-carlo-without-replacement-terminal-invariance"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}]
+    :expect  (fn [_]
+               (let [rets [0.05 -0.03 0.04 -0.02 0.06 -0.04 0.02 -0.01]
+                     r1   (val/run-monte-carlo rets 10000.0
+                                               {:trials 100 :seed 99 :mode :without-replacement
+                                                :max-dd-limit-pct 50.0 :prob-limit-pct 99.0})
+                     mc   (second r1)]
+                 (and (r/ok? r1)
+                      (< (cpp/fabs (- (double (:terminal-p25 mc)) (double (:terminal-p50 mc)))) 1e-9))))}
+
+   {:name    "wave5/o8-state-signals-and-multi-year-period-curves"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/set-candles :candles (multi-year-candles)}
+              {:type :exp/set-strategy :strategy {:name :ema-crossover :params {:fast-win 4 :slow-win 12}}}
+              {:type :exp/run :include-curves? true}]
+    :expect  (fn [s]
+               (let [res (get-in s [:last-result])
+                     ps  (get-in res [:curves :position-state])
+                     yrs (:yearly-curves res)
+                     reg (val/compute-period-regimes (assoc res :equity-curve (get-in res [:curves :equity])
+                                                                :position-state ps))]
+                 (and (= 90 (count ps))
+                      (every? #(contains? #{:long :flat} (:state %)) ps)
+                      (>= (count yrs) 2)
+                      (every? #(< (cpp/fabs (double (:ret-pct (first (:curve %))))) 1e-9) yrs)
+                      (<= 0.0 (:time-in-market-pct reg) 100.0))))}
+
+   {:name    "wave5/o8-applicative-validation-accumulates-all-errors"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}]
+    :expect  (fn [_]
+               (let [wfa-err (val/validate-wfa-opts {:is-bars 2 :oos-bars 1 :objective :bogus :min-is-trades -3} 10)
+                     mc-err  (val/validate-mc-opts {:trials 2 :mode :invalid :max-dd-limit-pct 150.0 :prob-limit-pct 0.0})]
+                 (and (r/err? wfa-err)
+                      (>= (count (:errors (second wfa-err))) 4)
+                      (r/err? mc-err)
+                      (>= (count (:errors (second mc-err))) 4))))}
+
+   {:name    "wave5/o8-pure-validation-views-edn-projections"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/set-candles :candles (multi-trade-candles)}
+              {:type :exp/set-strategy
+               :strategy {:name :sma-crossover :params {:fast-win [3 5] :slow-win [9 13]}}}
+              {:type :exp/set-walk-forward
+               :walk-forward {:is-bars 40 :oos-bars 20 :anchored? false :objective :total-return-pct}}
+              {:type :exp/run :include-curves? false}]
+    :expect  (fn [s]
+               (let [res  (:last-result s)
+                     wv   (vv/wfa-view (:walk-forward res))
+                     pv   (vv/plateau-view (:plateau res))
+                     mc-r (val/run-monte-carlo [0.03 -0.01 0.04 -0.02 0.02] 10000.0 {:trials 100 :seed 7})
+                     mv   (vv/mc-view (second mc-r))
+                     r0   (first (:runs res))
+                     rv   (vv/regimes-stress-view (val/compute-period-regimes r0))]
+                 (and (not (:empty? wv))
+                      (= 4 (count (:rows wv)))
+                      (not (:empty? pv))
+                      (= 4 (count (:rows pv)))
+                      (not (:empty? mv))
+                      (= 16 (count (:bar-xs mv)))
+                      (= 4 (count (:stress-rows rv))))))}])

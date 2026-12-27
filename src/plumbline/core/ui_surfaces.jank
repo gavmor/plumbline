@@ -187,10 +187,11 @@
 (def sizing-kind-options     ["Fixed %" "Risk % (1R)"])
 (def eod-flat-options        ["None" "XETR" "XLON" "XPAR" "XAMS" "XMIL" "XMAD" "XSWX" "IEX"])
 (def bt-lower-view-options
-  ["Drawdown" "Exit Audit" "Trade Log" "Stop Ablation" "Excursion & Sweep" "Trade Replay"])
+  ["Drawdown" "Exit Audit" "Trade Log" "Stop Ablation" "Excursion & Sweep" "Trade Replay" "Validation (O8)"])
 (def bt-trade-filter-options ["All" "Gaps" "Worst R"])
 (def bt-excursion-subview-options ["MAE Scatter" "MFE Giveback" "Stop Sweep" "E-Ratio"])
 (def bt-leak-reel-options ["All" "Worst MAE" "Round-Trippers" "Stopped-Then-Ran" "Ambiguous"])
+(def bt-o8-subview-options ["Walk-Forward" "Monte Carlo" "Plateau Grid" "Regimes & Stress"])
 
 (defn label->leak-reel-key [lbl]
   (case lbl
@@ -300,6 +301,7 @@
         tf-cur    (safe-selected bt-trade-filter-options (or (:bt-trade-filter st) "All"))
         esv-cur   (safe-selected bt-excursion-subview-options (or (:bt-excursion-subview st) "MAE Scatter"))
         lr-cur    (safe-selected bt-leak-reel-options (or (:bt-leak-filter st) "All"))
+        o8sv-cur  (safe-selected bt-o8-subview-options (or (:bt-o8-subview st) "Walk-Forward"))
         save-desc (if has-bt?
                     (facade/benign :bt-save-edn "Save Result EDN"
                                    {:type :studio/save-result-edn})
@@ -405,6 +407,31 @@
                                              0.0 40.0 {:type :studio/set-replay-pad})
                      (facade/toggle :bt-replay-show-k "Show k ATR" (boolean (if (contains? st :bt-replay-show-k?) (:bt-replay-show-k? st) true))
                                     {:type :studio/toggle :key :bt-replay-show-k?})
+                     (facade/selection :bt-o8-subview "O8 Sub-View" bt-o8-subview-options o8sv-cur
+                                       {:type :studio/select-o8-subview})
+                     (facade/bounded-numeric :bt-wfa-is "WFA IS Bars"
+                                             (clamp-num (or (:bt-wfa-is st) 40.0) 10.0 200.0)
+                                             10.0 200.0 {:type :studio/set-o8 :key :bt-wfa-is})
+                     (facade/bounded-numeric :bt-wfa-oos "WFA OOS Bars"
+                                             (clamp-num (or (:bt-wfa-oos st) 20.0) 5.0 100.0)
+                                             5.0 100.0 {:type :studio/set-o8 :key :bt-wfa-oos})
+                     (facade/toggle :bt-wfa-anchored "Anchored" (boolean (:bt-wfa-anchored? st))
+                                    {:type :studio/toggle :key :bt-wfa-anchored?})
+                     (facade/benign :bt-run-wfa "Run WFA"
+                                    {:type :studio/run-wfa})
+                     (facade/bounded-numeric :bt-mc-trials "MC Trials"
+                                             (clamp-num (or (:bt-mc-trials st) 250.0) 50.0 2000.0)
+                                             50.0 2000.0 {:type :studio/set-o8 :key :bt-mc-trials})
+                     (facade/bounded-numeric :bt-mc-seed "MC Seed"
+                                             (clamp-num (or (:bt-mc-seed st) 42.0) 1.0 9999.0)
+                                             1.0 9999.0 {:type :studio/set-o8 :key :bt-mc-seed})
+                     (facade/bounded-numeric :bt-mc-max-dd "Max DD %"
+                                             (clamp-num (or (:bt-mc-max-dd st) 20.0) 5.0 60.0)
+                                             5.0 60.0 {:type :studio/set-o8 :key :bt-mc-max-dd})
+                     (facade/benign :bt-run-mc "Run MC"
+                                    {:type :studio/run-mc})
+                     (facade/benign :bt-run-plateau "Run Plateau"
+                                    {:type :studio/run-plateau})
                      (facade/text-input :bt-local-path "CSV / JSONL Path"
                                         (or (:local-file-path st) "")
                                         {:type :studio/set-local-path})

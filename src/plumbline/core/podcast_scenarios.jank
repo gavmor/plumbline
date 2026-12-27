@@ -456,20 +456,23 @@
 
    {:name      "pod/lyop-e111-outlier-removal-sensitivity"
     :source    "LYoP E111 & E103 (21:22) — Dave & Michael: check if edge collapses after dropping top outlier trade(s)"
-    :status    :gap
-    :gaps      [{:id 18 :code :gap/outlier-removal-sensitivity
-                 :summary "compute-kpis lacks :return-ex-top-1 / :return-ex-top-3 outlier-removal sensitivity metrics"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/set-candles :candles (outlier-spike-candles)}
                 {:type :exp/set-strategy :strategy {:name :buy-and-hold :params {}}}
                 {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0}}
                 {:type :exp/run}]
-    ;; GAP #18: single +40% jump produces >30% total return, with no :return-ex-top-1 stress readout
+    ;; REPRESENTABLE (Wave 5 O8 closed Gap #18): single +40% jump produces >30% total return,
+    ;; while :return-ex-top-1 collapses to ~0% and flags :outlier-dependent? true
     :expect    (fn [s]
-                 (let [kpis (get-in s [:last-result :kpis])]
+                 (let [res  (:last-result s)
+                       kpis (:kpis res)]
                    (and (> (:total-return-pct kpis) 30.0)
-                        (nil? (:return-ex-top-1 kpis)))))}
+                        (some? (:return-ex-top-1 kpis))
+                        (< (double (:return-ex-top-1 kpis)) 1.0)
+                        (true? (get-in res [:outlier-sensitivity :outlier-dependent?])))))}
 
    ;; === Better System Trader (Secondary Validation Series) ===
 
@@ -543,75 +546,87 @@
 
    {:name      "pod/bst-ep060-walk-forward-is-oos-and-wfe"
     :source    "BST Ep. 060 — Robert Pardo: rolling IS->OOS Walk-Forward Optimization & WFE degradation score"
-    :status    :partial
-    :gaps      [{:id 14 :code :gap/walk-forward-is-oos-analysis
-                 :summary "Grid sweep evaluates 100% in-sample; no IS/OOS walk-forward stitching or :wfe ratio"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
                 {:type :exp/set-strategy :strategy {:name :sma-crossover
                                                     :params {:fast-win [4 6 8] :slow-win [14 20]}}}
+                {:type :exp/set-walk-forward :walk-forward {:is-bars 40 :oos-bars 14 :anchored? false
+                                                            :objective :total-return-pct}}
                 {:type :exp/run :include-curves? false}]
-    ;; PARTIAL / GAP #14: 3x2 Cartesian sweep runs today, but 100% in-sample with no :walk-forward or :wfe
+    ;; REPRESENTABLE (Wave 5 O8 closed Gap #14): 3x2 sweep + rolling IS->OOS WFA stitching
     :expect    (fn [s]
-                 (let [res (:last-result s)]
+                 (let [res (:last-result s)
+                       wfa (:walk-forward res)]
                    (and (= 6 (:sweep-count res))
-                        (nil? (:walk-forward res))
-                        (nil? (:wfe res)))))}
+                        (some? wfa)
+                        (= 4 (:fold-count wfa))
+                        (= 56 (count (:stitched-oos-curve wfa))))))}
 
    {:name      "pod/bst-ehlers-parameter-plateau-median-to-peak"
     :source    "BST (John Ehlers & Alvarez Ep. 003) — 50th-percentile-to-peak ratio & parameter-plateau stability"
-    :status    :partial
-    :gaps      [{:id 15 :code :gap/parameter-plateau-stability
-                 :summary "Grid sweep returns flat runs without :median-to-peak-ratio or neighbor :plateau-score"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
                 {:type :exp/set-strategy :strategy {:name :sma-crossover
                                                     :params {:fast-win [4 6 8] :slow-win [14 18 22]}}}
                 {:type :exp/run :include-curves? false}]
-    ;; PARTIAL / GAP #15: 3x3 grid expands to 9 runs, but lacks :median-to-peak-ratio and :plateau-score
+    ;; REPRESENTABLE (Wave 5 O8 closed Gap #15): 3x3 grid attaches Ehlers :median-to-peak-ratio & Alvarez :plateau-score
     :expect    (fn [s]
                  (let [res (:last-result s)]
                    (and (= 9 (:sweep-count res))
-                        (nil? (:median-to-peak-ratio res))
-                        (nil? (:plateau-score res)))))}
+                        (number? (:median-to-peak-ratio res))
+                        (<= 0.0 (double (:median-to-peak-ratio res)) 1.0)
+                        (number? (:plateau-score res))
+                        (<= 0.0 (double (:plateau-score res)) 1.0)
+                        (= 9 (count (get-in res [:plateau :cells]))))))}
 
    {:name      "pod/bst-ep061-monte-carlo-safe-f-and-ruin"
     :source    "BST Ep. 061 (Howard Bandy) & Kevin Davey — pre-committed SPC gate + Monte Carlo 95th DD, Ruin & Safe-F"
-    :status    :partial
-    :gaps      [{:id 16 :code :gap/monte-carlo-safe-f-and-ruin
-                 :summary "No seeded Monte Carlo trade-order bootstrap for 95th DD, Risk of Ruin, Safe-F, or CAR-25"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
                 {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
                 {:type :exp/set-acceptance :acceptance {:min-trades 2 :max-drawdown-pct 0.01}}
+                {:type :exp/set-monte-carlo :monte-carlo {:trials 200 :seed 42
+                                                          :max-dd-limit-pct 20.0 :prob-limit-pct 5.0}}
                 {:type :exp/run}]
-    ;; PARTIAL / GAP #16: pre-committed historical DD gate falsifies cleanly, but :monte-carlo / :safe-f absent
+    ;; REPRESENTABLE (Wave 5 O8 closed Gap #16): pre-committed DD gate falsifies AND seeded MC computes p95 DD, Ruin & Safe-F
     :expect    (fn [s]
-                 (let [res (:last-result s)]
+                 (let [res (:last-result s)
+                       mc  (:monte-carlo res)]
                    (and (false? (get-in res [:verdict :passed?]))
                         (some #(= :max-drawdown-pct %) (get-in res [:verdict :failed-checks]))
-                        (nil? (:monte-carlo res))
-                        (nil? (:safe-f res)))))}
+                        (some? mc)
+                        (number? (:dd-p95-pct mc))
+                        (number? (:risk-of-ruin-pct mc))
+                        (number? (:safe-f res)))))}
 
    {:name      "pod/bst-ep061-state-signals-and-yearly-curves"
     :source    "BST Ep. 061 (Howard Bandy) & LYoP E74 (24:50) — per-bar state signals & per-year reset curves"
-    :status    :gap
-    :gaps      [{:id 17 :code :gap/state-signals-and-yearly-curves
-                 :summary "No per-bar :position-state (:long/:flat/:short) series or :yearly-curves reset breakdown"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
                 {:type :exp/set-strategy :strategy {:name :ema-crossover :params {:fast-win 4 :slow-win 12}}}
                 {:type :exp/run :include-curves? true}]
-    ;; GAP #17: cumulative equity curve emitted (96 bars), but :position-state and :yearly-curves absent
+    ;; REPRESENTABLE (Wave 5 O8 closed Gap #17): 1:1 :position-state series (96 bars) & :yearly-curves reset breakdown
     :expect    (fn [s]
-                 (let [res (:last-result s)]
+                 (let [res (:last-result s)
+                       ps  (get-in res [:curves :position-state])
+                       yrs (:yearly-curves res)]
                    (and (= 96 (count (get-in res [:curves :equity])))
-                        (nil? (get-in res [:curves :position-state]))
-                        (nil? (:yearly-curves res)))))}
+                        (= 96 (count ps))
+                        (every? #(contains? #{:long :flat} (:state %)) ps)
+                        (seq yrs)
+                        (< (cpp/fabs (double (:ret-pct (first (:curve (first yrs)))))) 1e-9))))}
 
    ;; === Sparcero Multi-Currency Domain Strength ===
 

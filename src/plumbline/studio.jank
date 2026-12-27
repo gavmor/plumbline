@@ -16,6 +16,8 @@
             [plumbline.core.tape :as tape]
             [plumbline.core.transport-sm :as sm]
             [plumbline.core.ui-surfaces :as surf]
+            [plumbline.core.validation :as val]
+            [plumbline.core.validation-views :as valv]
             [plumbline.core.venue :as venue]
             [plumbline.shell.cache :as cache]
             [plumbline.shell.transport :as tx])
@@ -175,6 +177,18 @@
    :bt-replay-pad         10.0
    :bt-replay-show-k?     true
    :bt-verified-stop      nil
+   ;; Wave 5 (O8) Quantitative Validation Suite controls & explicit results
+   :bt-o8-subview         "Walk-Forward"
+   :bt-wfa-is             40.0
+   :bt-wfa-oos            20.0
+   :bt-wfa-anchored?      false
+   :bt-mc-trials          250.0
+   :bt-mc-seed            42.0
+   :bt-mc-max-dd          20.0
+   :bt-wfa-result         nil
+   :bt-mc-result          nil
+   :bt-plateau-result     nil
+   :bt-o8-err             nil
    ;; Memoized backtest cache
    :bt-cache-key     nil
    :bt-result        nil
@@ -213,6 +227,16 @@
           (<= 0.0 (double (:bt-replay-pad st)) 40.0)
           (integer? (:bt-selected-trade-idx st))
           (>= (long (:bt-selected-trade-idx st)) 0)
+          (m/finite-num? (:bt-wfa-is st))
+          (<= 10.0 (double (:bt-wfa-is st)) 200.0)
+          (m/finite-num? (:bt-wfa-oos st))
+          (<= 5.0 (double (:bt-wfa-oos st)) 100.0)
+          (m/finite-num? (:bt-mc-trials st))
+          (<= 50.0 (double (:bt-mc-trials st)) 2000.0)
+          (m/finite-num? (:bt-mc-seed st))
+          (<= 1.0 (double (:bt-mc-seed st)) 9999.0)
+          (m/finite-num? (:bt-mc-max-dd st))
+          (<= 5.0 (double (:bt-mc-max-dd st)) 60.0)
           (or (nil? candles-data) (m/candle-series? candles-data))
           (or (nil? trades-data) (m/trade-tape? trades-data))
           (or (nil? local-cs) (m/candle-series? local-cs))
@@ -223,6 +247,10 @@
 (def ablation-cache (atom {}))
 (def o7-analytics-cache (atom {}))
 (def verify-stop-cache (atom {}))
+(def o8-wfa-cache (atom nil))
+(def o8-mc-cache (atom nil))
+(def o8-plateau-cache (atom nil))
+(def o8-regime-cache (atom nil))
 
 (defn- selected-isin [st]
   (let [s (str/trim (or (:selected-inst st) ""))]
@@ -335,6 +363,13 @@
    (:bt-replay-pad st)
    (:bt-mae-sweep-k st)
    (:bt-replay-show-k? st)])
+
+(defn- validation-plot-slice [st]
+  [(current-candle-series st)
+   (:bt-result st)
+   (:bt-wfa-result st)
+   (:bt-mc-result st)
+   (:bt-plateau-result st)])
 
 (defn- push-xy-series! [series-name pts]
   (named-series-clear! series-name)
@@ -489,6 +524,24 @@
                 (push-seg-series! "rep-seg-k"        (:linked-k-stop segments))
                 (push-seg-series! "rep-seg-giveback" (:giveback-zone segments))))))))))
 
+(defn- upload-validation-buffers! [st]
+  (doseq [nm ["o8-wfa-eq" "o8-mc-dd" "o8-plat-bars" "o8-reg-wr"]]
+    (named-series-clear! nm))
+  (when-let [wfa (:bt-wfa-result st)]
+    (let [wv (valv/wfa-view wfa)]
+      (push-xy-series! "o8-wfa-eq" (map vector (:xs wv) (:ys wv)))))
+  (when-let [mc (:bt-mc-result st)]
+    (let [mv (valv/mc-view mc)]
+      (push-xy-series! "o8-mc-dd" (map vector (:bar-xs mv) (:bar-ys mv)))))
+  (when-let [plat (:bt-plateau-result st)]
+    (let [pv (valv/plateau-view plat)]
+      (push-xy-series! "o8-plat-bars" (map vector (:bar-xs pv) (:bar-ys pv)))))
+  (when-let [bt-res (:bt-result st)]
+    (when-let [cs (current-candle-series st)]
+      (let [reg (val/cached-regimes o8-regime-cache cs bt-res)
+            rv  (valv/regimes-stress-view reg)]
+        (push-xy-series! "o8-reg-wr" (map vector (:rolling-xs rv) (:rolling-ys rv)))))))
+
 (def plot-watch-key :studio/plot-sync)
 
 (defn uninstall-plot-watch!
@@ -510,7 +563,9 @@
                (when (not= (excursion-plot-slice old-st) (excursion-plot-slice new-st))
                  (upload-excursion-buffers! new-st))
                (when (not= (replay-plot-slice old-st) (replay-plot-slice new-st))
-                 (upload-replay-buffers! new-st)))))
+                 (upload-replay-buffers! new-st))
+               (when (not= (validation-plot-slice old-st) (validation-plot-slice new-st))
+                 (upload-validation-buffers! new-st)))))
 
 ;; ---------- Transport Dispatch ----------
 
@@ -760,6 +815,10 @@
                  :bt-result             (second res)
                  :bt-risk-err           nil
                  :bt-verified-stop      nil
+                 :bt-wfa-result         nil
+                 :bt-mc-result          nil
+                 :bt-plateau-result     nil
+                 :bt-o8-err             nil
                  :bt-selected-trade-idx 0)
           (swap! app-state assoc
                  :bt-cache-key key-vec
@@ -1818,6 +1877,205 @@
             (end-plot)))))
     (text "Waiting for candle series...")))
 
+(defn- studio-o8-grid-spec [st]
+  (let [spec  (studio-bt-spec st)
+        strat (get-in spec [:strategy :name])
+        pm    (or (get-in spec [:strategy :params]) {})]
+    (cond
+      (contains? #{:sma-crossover :ema-crossover} strat)
+      (let [fw (long (or (:fast-win pm) 6))
+            sw (long (or (:slow-win pm) 18))
+            fs (vec (distinct (filter #(>= % 2) [(max 2 (- fw 2)) fw (+ fw 2)])))
+            ss (vec (distinct (filter #(> % (apply max fs)) [(max 5 (- sw 4)) sw (+ sw 4)])))]
+        (assoc-in spec [:strategy :params] (assoc pm :fast-win fs :slow-win ss)))
+      (= :vwap-reversion strat)
+      (let [zb (double (or (:z-band pm) 0.006))]
+        (assoc-in spec [:strategy :params]
+                  (assoc pm :z-band [(max 0.001 (* 0.5 zb)) zb (* 1.5 zb) (* 2.0 zb)])))
+      :else spec)))
+
+(defn- run-o8-wfa! [st]
+  (when-let [cs (current-candle-series st)]
+    (let [spec  (studio-o8-grid-spec st)
+          fx-fn (venue/fx-rate-fn-from-index (current-fx-index st))
+          opts  {:is-bars   (long (:bt-wfa-is st))
+                 :oos-bars  (long (:bt-wfa-oos st))
+                 :anchored? (boolean (:bt-wfa-anchored? st))
+                 :objective :total-return-pct}
+          kvec  [(:bt-cache-key st) opts]
+          res   (val/cached-wfa o8-wfa-cache kvec spec cs fx-fn opts)]
+      (if (r/ok? res)
+        (swap! app-state assoc :bt-wfa-result (second res) :bt-o8-err nil)
+        (swap! app-state assoc :bt-o8-err (get-in res [1 :msg] "WFA failed"))))))
+
+(defn- run-o8-mc! [st]
+  (when-let [bt-res (:bt-result st)]
+    (let [opts {:trials           (long (:bt-mc-trials st))
+                :seed             (long (:bt-mc-seed st))
+                :max-dd-limit-pct (double (:bt-mc-max-dd st))
+                :prob-limit-pct   5.0}
+          kvec [(:bt-cache-key st) opts]
+          res  (val/cached-mc o8-mc-cache kvec (or (:trades bt-res) []) (:initial-capital st) opts)]
+      (if (r/ok? res)
+        (swap! app-state assoc :bt-mc-result (second res) :bt-o8-err nil)
+        (swap! app-state assoc :bt-o8-err (get-in res [1 :msg] "Monte Carlo failed"))))))
+
+(defn- run-o8-plateau! [st]
+  (when-let [cs (current-candle-series st)]
+    (let [spec  (studio-o8-grid-spec st)
+          fx-fn (venue/fx-rate-fn-from-index (current-fx-index st))
+          kvec  [(:bt-cache-key st) (:strategy st)]
+          g-res (exp/run-hypothesis spec {:source :studio} cs fx-fn {:include-curves? false})]
+      (if (r/ok? g-res)
+        (let [gd   (second g-res)
+              runs (or (:runs gd) [gd])
+              plat (val/cached-plateau o8-plateau-cache kvec runs {:score-key :total-return-pct})]
+          (swap! app-state assoc :bt-plateau-result plat :bt-o8-err nil))
+        (swap! app-state assoc :bt-o8-err (get-in g-res [1 :msg] "Plateau grid failed"))))))
+
+(defn- render-validation-view! [st bs bt-res lower-h]
+  (if-let [cs (current-candle-series st)]
+    (let [sub     (or (:bt-o8-subview st) "Walk-Forward")
+          plot-h  (max 110.0 (* 0.50 (max 180.0 (- lower-h 62.0))))
+          tbl-h   (max 90.0 (- lower-h plot-h 66.0))]
+      (when-let [{:keys [value]}
+                 (ui/render-selection! (surf/control-by-id bs :bt-o8-subview) {:width 140.0})]
+        (swap! app-state assoc :bt-o8-subview value))
+      (case sub
+        "Walk-Forward"
+        (do
+          (same-line)
+          (when-let [{:keys [cmd value]} (ui/render-bounded-numeric! (surf/control-by-id bs :bt-wfa-is) {:width 64.0})]
+            (swap! app-state assoc (:key cmd) value))
+          (same-line)
+          (when-let [{:keys [cmd value]} (ui/render-bounded-numeric! (surf/control-by-id bs :bt-wfa-oos) {:width 64.0})]
+            (swap! app-state assoc (:key cmd) value))
+          (same-line)
+          (when-let [{:keys [cmd value]} (ui/render-toggle! (surf/control-by-id bs :bt-wfa-anchored))]
+            (swap! app-state assoc (:key cmd) value))
+          (same-line)
+          (when (ui/render-action! (surf/control-by-id bs :bt-run-wfa) {:width 86.0})
+            (run-o8-wfa! @app-state)))
+
+        "Monte Carlo"
+        (do
+          (same-line)
+          (when-let [{:keys [cmd value]} (ui/render-bounded-numeric! (surf/control-by-id bs :bt-mc-trials) {:width 68.0})]
+            (swap! app-state assoc (:key cmd) value))
+          (same-line)
+          (when-let [{:keys [cmd value]} (ui/render-bounded-numeric! (surf/control-by-id bs :bt-mc-seed) {:width 62.0})]
+            (swap! app-state assoc (:key cmd) value))
+          (same-line)
+          (when-let [{:keys [cmd value]} (ui/render-bounded-numeric! (surf/control-by-id bs :bt-mc-max-dd) {:width 64.0})]
+            (swap! app-state assoc (:key cmd) value))
+          (same-line)
+          (when (ui/render-action! (surf/control-by-id bs :bt-run-mc) {:width 80.0})
+            (run-o8-mc! @app-state)))
+
+        "Plateau Grid"
+        (do
+          (same-line)
+          (when (ui/render-action! (surf/control-by-id bs :bt-run-plateau) {:width 105.0})
+            (run-o8-plateau! @app-state)))
+
+        nil)
+
+      (when-let [err (:bt-o8-err st)]
+        (text-wrapped 0.80 0.25 0.18 (str "Validation error: " err)))
+
+      (case sub
+        "Walk-Forward"
+        (let [wv (valv/wfa-view (:bt-wfa-result st))]
+          (text-colored 0.16 0.44 0.68 (:summary wv))
+          (when-not (:empty? wv)
+            (render-warnings-banner! (:warnings wv))
+            (when (begin-plot-axes (:title wv) -1.0 plot-h "UTC Time" (:base-ccy st) true false)
+              (plot-named-line "o8-wfa-eq" "Stitched OOS" 0.14 0.60 0.34 2.2)
+              (doseq [ft (:fold-vlines wv)]
+                (plot-vline ft "Fold" 0.60 0.60 0.66))
+              (end-plot))
+            (when (begin-table-ex "o8-wfa-table" 6 tbl-h)
+              (table-setup-col "Fold" 44.0)
+              (table-setup-col "Chosen Params" 185.0)
+              (table-setup-col "IS Ret" 74.0)
+              (table-setup-col "OOS Ret" 74.0)
+              (table-setup-col "IS/OOS Tr" 78.0)
+              (table-setup-col "OOS MaxDD" 0.0)
+              (table-headers-row)
+              (doseq [{:keys [fold params is-ret oos-ret trades oos-dd]} (:rows wv)]
+                (table-next-row)
+                (table-next-col) (text (str fold))
+                (table-next-col) (text params)
+                (table-next-col) (text is-ret)
+                (table-next-col) (text oos-ret)
+                (table-next-col) (text trades)
+                (table-next-col) (text oos-dd))
+              (end-table))))
+
+        "Monte Carlo"
+        (let [mv (valv/mc-view (:bt-mc-result st))]
+          (text-colored 0.16 0.44 0.68 (:summary mv))
+          (when-not (:empty? mv)
+            (render-warnings-banner! (:warnings mv))
+            (when (begin-plot-axes (:title mv) -1.0 (max 135.0 (- lower-h 62.0)) "Max Drawdown (%)" "Trials" false false)
+              (plot-named-bars "o8-mc-dd" "MC Trials" 0.8 0.22 0.50 0.78 0.82)
+              (when (:dd-p50 mv) (plot-vline (double (:dd-p50 mv)) "p50" 0.14 0.60 0.34))
+              (when (:dd-p95 mv) (plot-vline (double (:dd-p95 mv)) "p95" 0.88 0.56 0.12))
+              (when (:dd-p99 mv) (plot-vline (double (:dd-p99 mv)) "p99" 0.82 0.20 0.20))
+              (when (:dd-limit mv) (plot-vline (double (:dd-limit mv)) "Limit" 0.56 0.28 0.70))
+              (end-plot))))
+
+        "Plateau Grid"
+        (let [pv (valv/plateau-view (:bt-plateau-result st))]
+          (text-colored 0.16 0.44 0.68 (:summary pv))
+          (when-not (:empty? pv)
+            (render-warnings-banner! (:warnings pv))
+            (when (begin-plot-axes (:title pv) -1.0 plot-h "Ranked Grid Cell" "Return (%)" false false)
+              (plot-named-bars "o8-plat-bars" "Cell Score" 0.7 0.20 0.54 0.76 0.85)
+              (plot-vline (double (:median-vline pv)) "50th Pct" 0.88 0.56 0.12)
+              (end-plot))
+            (when (begin-table-ex "o8-plateau-table" 5 tbl-h)
+              (table-setup-col "Params (* Rec, ^ Peak)" 200.0)
+              (table-setup-col "Score" 74.0)
+              (table-setup-col "Nbr Mean" 78.0)
+              (table-setup-col "Stability" 72.0)
+              (table-setup-col "Class" 0.0)
+              (table-headers-row)
+              (doseq [{:keys [params score nbr-mean stability class]} (:rows pv)]
+                (table-next-row)
+                (table-next-col) (text params)
+                (table-next-col) (text score)
+                (table-next-col) (text nbr-mean)
+                (table-next-col) (text stability)
+                (table-next-col) (text class))
+              (end-table))))
+
+        ;; Default: "Regimes & Stress" (reactive, instant)
+        (let [reg (val/cached-regimes o8-regime-cache cs bt-res)
+              rv  (valv/regimes-stress-view reg)]
+          (text-colored 0.16 0.44 0.68 (:summary rv))
+          (when (seq (:rolling-xs rv))
+            (when (begin-plot-axes (:title rv) -1.0 plot-h "Closed Trade #" "Win Rate (%)" false false)
+              (plot-named-bars "o8-reg-wr" "Rolling Win %" 0.7 0.18 0.54 0.74 0.82)
+              (end-plot)))
+          (when (begin-table-ex "o8-stress-table" 3 (if (seq (:rolling-xs rv)) tbl-h (max 120.0 (- lower-h 62.0))))
+            (table-setup-col "Outlier / Period Slice" 170.0)
+            (table-setup-col "Return" 90.0)
+            (table-setup-col "Notes / MaxDD" 0.0)
+            (table-headers-row)
+            (doseq [{:keys [case ret note]} (:stress-rows rv)]
+              (table-next-row)
+              (table-next-col) (text case)
+              (table-next-col) (text ret)
+              (table-next-col) (text note))
+            (doseq [{:keys [period bars return max-dd]} (:period-rows rv)]
+              (table-next-row)
+              (table-next-col) (text (str "Period " period " (" bars " bars)"))
+              (table-next-col) (text return)
+              (table-next-col) (text (str "MaxDD " max-dd)))
+            (end-table)))))
+    (text "Waiting for candle series...")))
+
 (defn- render-backtest-tab! [st]
   (ensure-backtest!)
   (let [st     @app-state
@@ -1931,6 +2189,7 @@
               "Stop Ablation"     (render-stop-ablation-view! st lower-h)
               "Excursion & Sweep" (render-excursion-sweep-view! st bs bt-res lower-h)
               "Trade Replay"      (render-trade-replay-view! st bs bt-res lower-h)
+              "Validation (O8)"   (render-validation-view! st bs bt-res lower-h)
               ;; Default: "Drawdown"
               (when (begin-plot-axes "Drawdown (%)" -1.0 lower-h "UTC Time" "%" true false)
                 (plot-named-line "dd" "Drawdown %" 0.80 0.22 0.22 1.8)

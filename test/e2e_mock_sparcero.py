@@ -201,8 +201,8 @@ def main():
     try:
         # 0. Single-sourced kit.scenarios acceptance catalog via compiled APE
         p = run_cli(["scenarios"])
-        assert p.returncode == 0 and "96/96 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios catalog (96/96 passed)")
+        assert p.returncode == 0 and "106/106 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios catalog (106/106 passed)")
 
         p = run_cli(["scenarios", "--filter", "wave1/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
@@ -220,24 +220,56 @@ def main():
         assert p.returncode == 0 and "10/10 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter wave4/ (10/10 passed)")
 
+        p = run_cli(["scenarios", "--filter", "wave5/"])
+        assert p.returncode == 0 and "10/10 passed" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --filter wave5/ (10/10 passed)")
+
         p = run_cli(["scenarios", "--filter", "pod/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter pod/ (24/24 passed)")
 
         p = run_cli(["scenarios", "--gaps"])
         assert (p.returncode == 0
-                and "Recorded capability gaps (10):" in p.stdout
+                and "Recorded capability gaps (5):" in p.stdout
                 and "Gap #1 " not in p.stdout
-                and "Gap #2 " not in p.stdout
-                and "Gap #3 " not in p.stdout
-                and "Gap #4 " not in p.stdout
-                and "Gap #5 " not in p.stdout
-                and "Gap #6 " not in p.stdout
-                and "Gap #7 " not in p.stdout
-                and "Gap #8 " not in p.stdout
                 and "Gap #9 " not in p.stdout
-                and "Gap #10 " in p.stdout), p.stdout + p.stderr
-        print("ok   compiled APE scenarios --gaps (10 remaining gaps; Gaps #1-#9 closed)")
+                and "Gap #14 " not in p.stdout
+                and "Gap #15 " not in p.stdout
+                and "Gap #16 " not in p.stdout
+                and "Gap #17 " not in p.stdout
+                and "Gap #18 " not in p.stdout
+                and "Gap #10 " in p.stdout
+                and "Gap #19 " in p.stdout), p.stdout + p.stderr
+        print("ok   compiled APE scenarios --gaps (5 remaining gaps; Gaps #1-#9 & #14-#18 closed)")
+
+        # Wave 5 (O8): CLI --wfa-is/--wfa-oos, --mc-trials/--mc-seed/--mc-max-dd, --plateau, --regimes, --outlier-stress
+        p_o8_txt = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12",
+                            "--wfa-is", "40", "--wfa-oos", "20",
+                            "--mc-trials", "120", "--mc-seed", "42", "--mc-max-dd", "20",
+                            "--plateau", "--regimes", "--outlier-stress"])
+        assert (p_o8_txt.returncode == 0
+                and "Walk-Forward Analysis" in p_o8_txt.stdout
+                and "Monte Carlo Resampling" in p_o8_txt.stdout
+                and "Safe-F=" in p_o8_txt.stdout
+                and "Parameter Plateau Stability" in p_o8_txt.stdout
+                and "Period Regimes & State Exposure" in p_o8_txt.stdout
+                and "Outlier-Removal Stress" in p_o8_txt.stdout), p_o8_txt.stdout + p_o8_txt.stderr
+        print("ok   Wave 5 (O8) CLI human summaries (WFA, Monte Carlo, Plateau, Regimes, Outlier Stress)")
+
+        p_o8_edn = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12",
+                            "--wfa-is", "40", "--wfa-oos", "20", "--wfa-anchored",
+                            "--mc-trials", "80", "--mc-seed", "42", "--plateau", "--regimes", "--edn"])
+        assert (p_o8_edn.returncode == 0
+                and ":walk-forward" in p_o8_edn.stdout
+                and ":monte-carlo" in p_o8_edn.stdout
+                and ":plateau" in p_o8_edn.stdout
+                and ":regimes" in p_o8_edn.stdout
+                and ":outlier-sensitivity" in p_o8_edn.stdout), p_o8_edn.stdout + p_o8_edn.stderr
+        print("ok   Wave 5 (O8) CLI --edn parity (:walk-forward :monte-carlo :plateau :regimes :outlier-sensitivity)")
+
+        p_o8_bad = run_cli(["backtest", "--strategy", "sma", "--wfa-is", "2", "--wfa-oos", "1"])
+        assert p_o8_bad.returncode == 2 and "invalid-is-bars" in p_o8_bad.stderr and "invalid-oos-bars" in p_o8_bad.stderr, p_o8_bad.stdout + p_o8_bad.stderr
+        print("ok   Wave 5 (O8) CLI rejects invalid WFA flags with accumulated exit 2 errors")
 
         # Wave 4 (O7): CLI --mae-sweep, --verify-stop-k, --e-ratio-horizons, --fragility-audit (human + --edn + invalid guard)
         p_o7_txt = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12",

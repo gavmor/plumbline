@@ -88,40 +88,35 @@ Each gap records: (1) timestamped/attributed evidence, (2) current app state ver
 - **Recurrence / Priority:** E52, E103, E114 — **P1 (Build 5)**.
 - **Scenario:** `pod/lyop-e52-short-side-and-long-short-split`
 
-### Gap 14 — Rolling / anchored Walk-Forward Analysis (IS → OOS) & WFE ratio
+### Gap 14 — Rolling / anchored Walk-Forward Analysis (IS → OOS) & WFE ratio — **[CLOSED in Wave 5 (`O8`)]**
 - **Evidence:** *Better System Trader* Ep. 060 (Robert Pardo): *"in-sample optimization alone is not a valid test of a strategy ... string together 20 to 40 out-of-sample test periods"*; Ehlers: intraday WFA uses 2-month IS (~40 trades) stepped 1 week OOS.
-- **Current state:** [`run-hypothesis`](../src/sparcero/core/experiment.jank) sweeps `expand-param-grid` across 100% of `candles` with zero IS/OOS partitioning, no stitched OOS equity curve, and no `:wfe` ratio.
-- **Proposed change:** Add pure `run-walk-forward` in `sparcero.core.experiment` accepting `{:is-bars :oos-bars :anchored? :objective}` and returning stitched OOS curve, per-window chosen params, and `:wfe`. Render shaded IS | OOS regions on Studio's Equity plot.
-- **Recurrence / Priority:** Ep. 060, Ep. 061, Ehlers — **P0 (Build 4)**.
-- **Scenario:** `pod/bst-ep060-walk-forward-is-oos-and-wfe`
+- **Resolution:** [`run-walk-forward`](../src/plumbline/core/validation.jank) + `:trade-gate-idx` leak-free warmup in [`step-bar`](../src/plumbline/core/backtest.jank) optimize parameters strictly on each IS slice (Law #13), evaluate OOS without bar-drop bias, chain OOS equity multiplicatively (Law #14), and compute bar-normalized `:wfe` + `:warnings` (`:wfe-nonpositive-is`, `:wfe-low-folds`, `:wfe-low-n-window`), surfaced via `evaluate-acceptance` (`:min-wfe`), CLI `--wfa-is`/`--wfa-oos`/`--wfa-anchored`, and Studio's `Validation (O8)` → `Walk-Forward` lower view.
+- **Recurrence / Priority:** Ep. 060, Ep. 061, Ehlers — **P0 (Closed in Wave 5)**.
+- **Scenario:** `pod/bst-ep060-walk-forward-is-oos-and-wfe` (now `:representable`)
 
-### Gap 15 — Parameter-plateau stability & 50th-percentile-to-peak ratio
+### Gap 15 — Parameter-plateau stability & 50th-percentile-to-peak ratio — **[CLOSED in Wave 5 (`O8`)]**
 - **Evidence:** *Better System Trader* Ep. 003 (Cesar Alvarez: pick the 2nd/3rd best cell on a plateau, never a cliff at 14 that fails at 13 & 15) & John Ehlers (*Why Backtesting Fails*: sort grid results by profit and compare **50th percentile profit to peak profit** before running WFA).
-- **Current state:** [`run-hypothesis`](../src/sparcero/core/experiment.jank) returns flat `:runs` with no neighborhood stability score, no median-to-peak ratio, and no 2D heatmap projection.
-- **Proposed change:** Compute `:median-to-peak-ratio` and per-cell `:neighbor-stability` on grid sweeps; add an `ImPlot` 2D Parameter Plateau Heatmap to Studio Backtest.
-- **Recurrence / Priority:** Ep. 003, Ep. 043, Ep. 206, Ehlers — **P0 (Build 4)**.
-- **Scenario:** `pod/bst-ehlers-parameter-plateau-median-to-peak`
+- **Resolution:** [`analyze-parameter-plateau`](../src/plumbline/core/validation.jank) computes exact `:median-to-peak-ratio` (`0.0` when peak `<= 0`, Law #16), per-cell L1=1 `:neighbor-stability` (`:plateau` / `:fragile` / `:cliff`), and broad-plateau `:recommended-cell` (`argmax score * neighbor-stability`), auto-attached to multi-run sweeps in [`run-hypothesis`](../src/plumbline/core/experiment.jank) and rendered in CLI `--plateau` + Studio `Plateau Grid`.
+- **Recurrence / Priority:** Ep. 003, Ep. 043, Ep. 206, Ehlers — **P0 (Closed in Wave 5)**.
+- **Scenario:** `pod/bst-ehlers-parameter-plateau-median-to-peak` (now `:representable`)
 
-### Gap 16 — Monte Carlo trade-order resampling, Risk of Ruin & Safe-F / CAR-25
+### Gap 16 — Monte Carlo trade-order resampling, Risk of Ruin & Safe-F / CAR-25 — **[CLOSED in Wave 5 (`O8`)]**
 - **Evidence:** *Better System Trader* Kevin Davey (*6 Ways* / *Fooling You*: 1,000–2,500 trade shuffles reveal -24.6% MC median DD & 33% Risk of Ruin behind an -11% historical DD) & Ep. 061 Dr. Howard Bandy (4-parameter risk tolerance `{:account :horizon :max-dd-pct :prob-limit}` → **Safe-F** position fraction & **CAR-25** objective).
-- **Current state:** No deterministic seeded Monte Carlo resampler exists in `sparcero.core.experiment`; acceptance checks evaluate only single-path historical `:max-drawdown-pct`.
-- **Proposed change:** Implement deterministic PRNG (xoshiro/splitmix64, explicit `:seed`) trade-order bootstrapper returning `{:dd-median-pct :dd-p95-pct :risk-of-ruin-pct :safe-f :car-25}` and wire into `:acceptance` + Studio MC DD histogram.
-- **Recurrence / Priority:** Davey, Ep. 061 Bandy, Ep. 111 Walton — **P0 (Build 4)**.
-- **Scenario:** `pod/bst-ep061-monte-carlo-safe-f-and-ruin`
+- **Resolution:** [`run-monte-carlo`](../src/plumbline/core/validation.jank) implements a pure deterministic 64-bit-safe PRNG (`:with-replacement` bootstrap default + `:without-replacement` Fisher-Yates diagnostic, Law #15) computing `:dd-p50-pct`, `:dd-p95-pct`, `:dd-p99-pct`, `:risk-of-ruin-pct`, and Common-Random-Numbers binary-searched `:safe-f` & `:car-25` (`:safe-f-dd-p95-pct <= :max-dd-pct` monotonicity), wired into `evaluate-acceptance` (`:max-mc-dd-p95-pct`, `:max-risk-of-ruin-pct`), CLI `--mc-trials`/`--mc-seed`/`--mc-max-dd`, and Studio `Monte Carlo`.
+- **Recurrence / Priority:** Davey, Ep. 061 Bandy, Ep. 111 Walton — **P0 (Closed in Wave 5)**.
+- **Scenario:** `pod/bst-ep061-monte-carlo-safe-f-and-ruin` (now `:representable`)
 
-### Gap 17 — State-signal bar series & per-period (yearly/rolling) equity reset breakdown
+### Gap 17 — State-signal bar series & per-period (yearly/rolling) equity reset breakdown — **[CLOSED in Wave 5 (`O8`)]**
 - **Evidence:** *Better System Trader* Ep. 061 (Dr. Howard Bandy: converting impulse entries into per-bar `:long`/`:flat`/`:short` **state signals** yields 126 daily validation points per 6 months instead of a handful of closed trades); *Line Your Own Pockets* E74 (`24:50` Michael praises resetting equity curves per calendar year into small-multiple boxes); Ep. 184 (Nesnidal rolling 10-trade regime stats).
-- **Current state:** [`run-backtest`](../src/sparcero/core/backtest.jank) emits only cumulative `:equity-curve` and `:drawdown-curve` — no per-bar `:position-state` vector, no `:rolling-regimes`, and no `:yearly-curves`.
-- **Proposed change:** Emit `:position-state` (`:long`/`:flat`/`:short` per bar), rolling N-trade stats, and calendar-period reset curves; expose a Period Breakdown toggle in Studio.
-- **Recurrence / Priority:** Ep. 061, E74 (`24:50`), Ep. 184 — **P1 (Build 4)**.
-- **Scenario:** `pod/bst-ep061-state-signals-and-yearly-curves`
+- **Resolution:** [`run-backtest`](../src/plumbline/core/backtest.jank) emits 1:1 per-bar `:position-state` (`:long`/`:flat`, Law #17), `:time-in-market-pct`, and UTC-year rebased `:yearly-curves` (starting at `0.0%`), paired with [`compute-period-regimes`](../src/plumbline/core/validation.jank) rolling N-trade regime metrics (`:pf`, `:avg-r`, `:win-rate-pct`, `:net-pnl`), surfaced via CLI `--regimes` and Studio `Regimes & Stress`.
+- **Recurrence / Priority:** Ep. 061, E74 (`24:50`), Ep. 184 — **P1 (Closed in Wave 5)**.
+- **Scenario:** `pod/bst-ep061-state-signals-and-yearly-curves` (now `:representable`)
 
-### Gap 18 — Outlier-removal sensitivity stress test
+### Gap 18 — Outlier-removal sensitivity stress test — **[CLOSED in Wave 5 (`O8`)]**
 - **Evidence:** *Line Your Own Pockets* E111 (*Backtesting a Swing Trading Strategy*: how outliers dominate trailing exits) & E103 (`21:22` Michael notes a single 10-ATR outlier messes up aggregate stats).
-- **Current state:** [`compute-kpis`](../src/sparcero/core/backtest.jank) reports only full-trade-list totals; no `:return-ex-top-1` / `:return-ex-top-3` sensitivity metric exists.
-- **Proposed change:** Add pure `outlier-sensitivity` summary dropping top 1 and top 3 winning trades (and worst 1 loser) and show side-by-side in Studio's Stress panel.
-- **Recurrence / Priority:** E111, E103 — **P1 (Build 2)**.
-- **Scenario:** `pod/lyop-e111-outlier-removal-sensitivity`
+- **Resolution:** [`compute-outlier-sensitivity`](../src/plumbline/core/backtest.jank) computes `:return-ex-top-1`, `:return-ex-top-3`, `:return-ex-worst-1`, `:top-1-share-pct`, and `:outlier-dependent?` (Law #18 ordering across both closed trades and open MTM buy-and-hold positions), attached directly to `:kpis` and `:outlier-sensitivity`, and rendered in CLI `--outlier-stress` and Studio `Regimes & Stress`.
+- **Recurrence / Priority:** E111, E103 — **P1 (Closed in Wave 5)**.
+- **Scenario:** `pod/lyop-e111-outlier-removal-sensitivity` (now `:representable`)
 
 ### Gap 19 — Multi-instrument portfolio execution & priority preemption
 - **Evidence:** *Line Your Own Pockets* E52 (`24:41` 3 competing strategies sharing buying power; `34:34–37:16` Dave preempting lower-ranked open positions when a statistically dominant signal fires) & *Better System Trader* Ep. 060 (Pardo) / Ep. 043 (Nesnidal cross-market validation).

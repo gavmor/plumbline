@@ -1059,7 +1059,8 @@
         dd-days (if (and uw? dd-t0) (/ (- (double t-sec) (double dd-t0)) 86400.0) 0.0)
         prev-eq (:prev-eq st)
         bar-ret (when (and prev-eq (pos? (double prev-eq)))
-                  (/ (- mtm-eq (double prev-eq)) (double prev-eq)))]
+                  (/ (- mtm-eq (double prev-eq)) (double prev-eq)))
+        pos-st  (if (pos? (double (:shares st))) :long :flat)]
     (cond-> (assoc st
                    :peak-eq         peak1
                    :prev-eq         mtm-eq
@@ -1073,21 +1074,29 @@
                                       (long (:underwater-bars st))))
       true    (update :equity-curve conj {:t-sec t-sec :v mtm-eq})
       true    (update :drawdown-curve conj {:t-sec t-sec :v (* -100.0 dd)})
+      true    (update :position-state conj {:t-sec   t-sec
+                                            :state   pos-st
+                                            :bar-ret (double (or bar-ret 0.0))})
       bar-ret (update :returns conj bar-ret))))
 
 (defn- step-bar
-  "Single-pass 4-phase causal bar step composed from pure phase functions."
-  [signal-fn {:keys [base-ccy] :as params} plan fx-rate-fn]
-  (fn [st {:keys [t-sec currency] :as bar}]
-    (let [spot-fx (if (= currency base-ccy) 1.0 (double (fx-rate-fn t-sec currency base-ccy)))]
-      (-> st
-          (phase-1-open-fill bar spot-fx params plan)
-          (phase-2-risk-exit bar spot-fx params plan)
-          (phase-3-timed-exit bar spot-fx params plan)
-          (fold-holding-excursion bar)
-          (phase-4-signal bar spot-fx signal-fn params plan)
-          (record-equity-point bar spot-fx params)
-          (update :bar-idx inc)))))
+  "Single-pass 4-phase causal bar step composed from pure phase functions.
+   Honors optional `:trade-gate-idx` (default 0) so WFA OOS folds warm up indicators
+   causally on trailing IS bars with zero pre-OOS trades or equity distortion."
+  [signal-fn {:keys [base-ccy trade-gate-idx] :as params} plan fx-rate-fn]
+  (let [gate (long (or trade-gate-idx 0))]
+    (fn [st {:keys [t-sec currency] :as bar}]
+      (if (< (long (:bar-idx st)) gate)
+        (update st :bar-idx inc)
+        (let [spot-fx (if (= currency base-ccy) 1.0 (double (fx-rate-fn t-sec currency base-ccy)))]
+          (-> st
+              (phase-1-open-fill bar spot-fx params plan)
+              (phase-2-risk-exit bar spot-fx params plan)
+              (phase-3-timed-exit bar spot-fx params plan)
+              (fold-holding-excursion bar)
+              (phase-4-signal bar spot-fx signal-fn params plan)
+              (record-equity-point bar spot-fx params)
+              (update :bar-idx inc)))))))
 
 ;; ---------- Associative Trade-Stats Monoid (Product + Map-Merge + Streak) ----------
 
@@ -1391,10 +1400,87 @@
               (* 252.0 (/ (double n) (double n-days)))
               (* 252.0 (/ 28800.0 median-dt)))))))))
 
+(defn compute-outlier-sensitivity
+  "Pure outlier-removal stress test (Gap #18, LYoP E111 / E103):
+   Computes return ex-top-1, ex-top-3, and ex-worst-1 trades (including any open
+   mark-to-market position at end-of-series) so single-outlier dependency is obvious."
+  [initial-cap final-eq trades shares]
+  (let [cap        (double initial-cap)
+        tot-pnl    (- (double final-eq) cap)
+        closed     (filter #(some? (:pnl %)) trades)
+        closed-sum (reduce + 0.0 (map #(double (:pnl %)) closed))
+        open-pnl   (when (pos? (double (or shares 0.0)))
+                     (- tot-pnl closed-sum))
+        pnls       (cond-> (mapv #(double (:pnl %)) closed)
+                     (some? open-pnl) (conj open-pnl))
+        n          (count pnls)]
+    (if (or (zero? n) (<= cap 0.0))
+      {:trade-sample-count 0
+       :return-full-pct    (if (pos? cap) (* 100.0 (/ tot-pnl cap)) 0.0)
+       :return-ex-top-1    nil
+       :return-ex-top-3    nil
+       :return-ex-worst-1  nil
+       :top-1-share-pct    nil
+       :outlier-dependent? false}
+      (let [pos-desc  (vec (sort > (filter pos? pnls)))
+            neg-asc   (vec (sort < (filter neg? pnls)))
+            top1      (double (or (first pos-desc) 0.0))
+            top3      (reduce + 0.0 (take 3 pos-desc))
+            worst1    (double (or (first neg-asc) 0.0))
+            ex1-pnl   (- tot-pnl top1)
+            ex3-pnl   (- tot-pnl top3)
+            exw1-pnl  (- tot-pnl worst1)
+            share1    (when (and (pos? tot-pnl) (pos? top1))
+                        (* 100.0 (/ top1 tot-pnl)))]
+        {:trade-sample-count n
+         :return-full-pct    (* 100.0 (/ tot-pnl cap))
+         :return-ex-top-1    (* 100.0 (/ ex1-pnl cap))
+         :return-ex-top-3    (* 100.0 (/ ex3-pnl cap))
+         :return-ex-worst-1  (* 100.0 (/ exw1-pnl cap))
+         :top-1-share-pct    share1
+         :outlier-dependent? (boolean (and (pos? tot-pnl) (<= ex3-pnl 0.0)))}))))
+
+(defn compute-yearly-curves
+  "Pure calendar-period reset curves (Gap #17, LYoP E74 / Bandy Ep. 061):
+   Groups `equity-curve` by UTC calendar year (`YYYY`), rebasing each period's
+   starting equity to 0.0% return with per-period return and max drawdown."
+  [equity-curve]
+  (if (empty? equity-curve)
+    []
+    (let [grouped (reduce (fn [acc {:keys [t-sec] :as pt}]
+                            (let [yr (subs (m/epoch-sec->iso-date t-sec) 0 4)]
+                              (update acc yr (fnil conj []) pt)))
+                          {}
+                          equity-curve)]
+      (->> (sort (keys grouped))
+           (mapv (fn [yr]
+                   (let [pts  (get grouped yr)
+                         eq0  (double (:v (first pts)))
+                         eq1  (double (:v (last pts)))
+                         ret  (if (pos? eq0) (* 100.0 (/ (- eq1 eq0) eq0)) 0.0)
+                         {:keys [max-dd curve]}
+                         (reduce (fn [{:keys [peak max-dd curve]} {:keys [t-sec v]}]
+                                   (let [v'  (double v)
+                                         p1  (max (double peak) v')
+                                         dd  (if (pos? p1) (* 100.0 (/ (- p1 v') p1)) 0.0)
+                                         rp  (if (pos? eq0) (* 100.0 (/ (- v' eq0) eq0)) 0.0)]
+                                     {:peak   p1
+                                      :max-dd (max (double max-dd) dd)
+                                      :curve  (conj curve {:t-sec t-sec :ret-pct rp})}))
+                                 {:peak eq0 :max-dd 0.0 :curve []}
+                                 pts)]
+                     {:period           yr
+                      :start-t-sec      (:t-sec (first pts))
+                      :end-t-sec        (:t-sec (last pts))
+                      :bars             (count pts)
+                      :return-pct       ret
+                      :max-drawdown-pct max-dd
+                      :curve            curve})))))))
+
 (defn- compute-kpis-and-attribution
-  [initial-cap candles {:keys [equity-curve max-dd returns trades
-                               max-dd-bars max-dd-days underwater-bars]}]
-  (let [final-eq  (double (:v (last equity-curve)))
+  [initial-cap candles {:keys [equity-curve max-dd returns trades shares
+                               max-dd-bars max-dd-days underwater-bars position-state]}]
+  (let [final-eq  (if (seq equity-curve) (double (:v (last equity-curve))) (double initial-cap))
         tot-ret   (/ (- final-eq initial-cap) initial-cap)
         n-bars    (count equity-curve)
         n-ret     (count returns)
@@ -1417,10 +1503,13 @@
         {:keys [kpis exit-attribution]} (finalize-trade-metrics closed)
         exc-sum   (finalize-excursion-summary
                    (fold-map excursion-monoid trade->excursion closed))
+        out-sens  (compute-outlier-sensitivity initial-cap final-eq trades shares)
+        in-mkt    (count (filter #(= :long (:state %)) position-state))
+        tim-pct   (if (pos? n-bars) (* 100.0 (/ (double in-mkt) (double n-bars))) 0.0)
         sharpe    (when (and std-ret (pos? std-ret) (pos? fill-cnt))
                     (* (cpp/sqrt ann) (/ mean-ret std-ret)))
-        t0        (double (:t-sec (first equity-curve)))
-        t1        (double (:t-sec (last equity-curve)))
+        t0        (if (seq equity-curve) (double (:t-sec (first equity-curve))) 0.0)
+        t1        (if (seq equity-curve) (double (:t-sec (last equity-curve))) 0.0)
         years     (/ (- t1 t0) (* 365.25 86400.0))
         cagr      (when (and (> years 0.002) (pos? final-eq))
                     (- (cpp/pow (/ final-eq initial-cap) (/ 1.0 years)) 1.0))
@@ -1445,12 +1534,18 @@
       :max-dd-bars                 (long max-dd-bars)
       :max-dd-days                 (double max-dd-days)
       :pct-bars-underwater         uw-pct
+      :time-in-market-pct          tim-pct
       :avg-notional-pct            avg-notl
+      :return-ex-top-1             (:return-ex-top-1 out-sens)
+      :return-ex-top-3             (:return-ex-top-3 out-sens)
+      :return-ex-worst-1           (:return-ex-worst-1 out-sens)
+      :top-1-share-pct             (:top-1-share-pct out-sens)
       :trade-count                 open-cnt
       :closed-trade-count          (:closed-trade-count kpis)
       :fill-count                  fill-cnt}
      exit-attribution
-     exc-sum]))
+     exc-sum
+     out-sens]))
 
 (defn- build-risk-audit-warnings [audit {:keys [risk-r-mode? eod-flat-active?]}]
   (let [{:keys [gap-through-stops extra-gap-loss ambiguous-hl-bars worst-r gap-50-equity-hit-pct]} audit]
@@ -1588,14 +1683,17 @@
   "Pure entry point: accepts validated :plumbline/candle-series, compiles static `:risk`
    closures once, fuses indicator transducers (including Wilder ATR) + 4-phase execution
    in one `transduce` pass, and returns [:ok {:kpis :exit-attribution :excursion-summary
-   :risk-audit :risk :equity-curve :drawdown-curve :trades :signals :warnings}]."
+   :outlier-sensitivity :risk-audit :risk :equity-curve :drawdown-curve :position-state
+   :yearly-curves :trades :signals :warnings}]."
   [params candle-series fx-rate-fn]
   (r/rbind (validate-params params candle-series)
            (fn [p]
              (if-let [sig-fn (get strategies (:strategy p))]
                (let [candles     (m/series-candles candle-series)
-                     plan        (compile-risk-plan p)
-                     cap         (double (:initial-capital p))
+                     gate        (long (or (:trade-gate-idx params) 0))
+                     p'          (assoc p :trade-gate-idx gate)
+                     plan        (compile-risk-plan p')
+                     cap         (double (:initial-capital p'))
                      init-audit  {:gap-through-stops     0
                                   :extra-gap-loss        0.0
                                   :ambiguous-hl-bars     0
@@ -1634,27 +1732,35 @@
                                   :risk-audit          init-audit
                                   :equity-curve        []
                                   :drawdown-curve      []
+                                  :position-state      []
                                   :signals             []
                                   :returns             []
                                   :trades              []}
-                     final-st    (transduce (indicator-xf p)
-                                            (completing (step-bar sig-fn p plan fx-rate-fn))
+                     final-st    (transduce (indicator-xf p')
+                                            (completing (step-bar sig-fn p' plan fx-rate-fn))
                                             init
                                             candles)
-                     [kpis attr exc-sum] (compute-kpis-and-attribution cap candles final-st)
+                     active-bars (if (and (pos? gate) (< gate (count candles)))
+                                   (subvec candles gate)
+                                   candles)
+                     [kpis attr exc-sum out-sens] (compute-kpis-and-attribution cap active-bars final-st)
+                     yr-curves   (compute-yearly-curves (:equity-curve final-st))
                      audit       (:risk-audit final-st)
                      warnings    (-> (m/series-warnings candle-series)
-                                     (r/merge-warnings (detect-data-anomalies candles))
+                                     (r/merge-warnings (detect-data-anomalies active-bars))
                                      (r/merge-warnings (build-risk-audit-warnings audit plan)))]
-                 (r/ok {:kpis              kpis
-                        :exit-attribution  attr
-                        :excursion-summary exc-sum
-                        :risk-audit        audit
-                        :risk              (:risk p)
-                        :equity-curve      (:equity-curve final-st)
-                        :drawdown-curve    (:drawdown-curve final-st)
-                        :trades            (:trades final-st)
-                        :signals           (:signals final-st)
-                        :warnings          warnings}))
+                 (r/ok {:kpis                kpis
+                        :exit-attribution    attr
+                        :excursion-summary   exc-sum
+                        :outlier-sensitivity out-sens
+                        :risk-audit          audit
+                        :risk                (:risk p')
+                        :equity-curve        (:equity-curve final-st)
+                        :drawdown-curve      (:drawdown-curve final-st)
+                        :position-state      (:position-state final-st)
+                        :yearly-curves       yr-curves
+                        :trades              (:trades final-st)
+                        :signals             (:signals final-st)
+                        :warnings            warnings}))
                (r/err :unknown-strategy :strategy
                       (str "Unknown strategy: " (:strategy p)))))))

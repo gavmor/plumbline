@@ -399,6 +399,50 @@
         (finally
           (at/stop-studio! ctx))))))
 
+(deftest o8-validation-suite-studio-test
+  (testing "Wave 5 (O8): Backtest Lower View exposes Validation (O8) with explicit Walk-Forward, Monte Carlo, Plateau Grid triggers and reactive Regimes & Stress with zero new C++ FFI"
+    (let [ctx (at/start-studio! {:mock? true})]
+      (try
+        (at/open-tab! ctx :backtest)
+        (at/select-lower-view! ctx "Validation (O8)")
+
+        (testing "Walk-Forward sub-view exposes WFA controls and executes explicit Run WFA"
+          (let [labels (at/visible-labels ctx)]
+            (is (contains? labels "O8 Sub-View") "Expected O8 Sub-View selector")
+            (is (contains? labels "WFA IS Bars") "Expected WFA IS Bars numeric control")
+            (is (contains? labels "WFA OOS Bars") "Expected WFA OOS Bars numeric control")
+            (is (contains? labels "Run WFA") "Expected explicit Run WFA button"))
+          (at/run-wfa! ctx)
+          (is (seq (at/visible-labels-matching ctx ["WFE:" "OOS Return:"]))
+              (str "Expected WFA summary banner after clicking Run WFA; got: "
+                   (pr-str (at/visible-labels-matching ctx ["WFE" "OOS" "Validation"])))))
+
+        (testing "Monte Carlo sub-view exposes MC controls and computes DD percentiles & Safe-F"
+          (at/select-o8-subview! ctx "Monte Carlo")
+          (is (contains? (at/visible-labels ctx) "Run MC") "Expected explicit Run MC button")
+          (at/run-mc! ctx)
+          (is (seq (at/visible-labels-matching ctx ["DD p50/p95/p99:" "Safe-F:"]))
+              (str "Expected Monte Carlo summary banner after clicking Run MC; got: "
+                   (pr-str (at/visible-labels-matching ctx ["DD" "Safe-F" "MC"])))))
+
+        (testing "Plateau Grid sub-view computes Ehlers Median/Peak ratio and Alvarez stability table"
+          (at/select-o8-subview! ctx "Plateau Grid")
+          (is (contains? (at/visible-labels ctx) "Run Plateau") "Expected explicit Run Plateau button")
+          (at/run-plateau! ctx)
+          (is (seq (at/visible-labels-matching ctx ["Median/Peak:" "Plateau Score:"]))
+              (str "Expected Plateau summary banner after clicking Run Plateau; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Median/Peak" "Plateau"])))))
+
+        (testing "Regimes & Stress sub-view renders reactively with Time in Market and Ex-Top-1/Ex-Top-3 stress rows"
+          (at/select-o8-subview! ctx "Regimes & Stress")
+          (is (seq (at/visible-labels-matching ctx ["Time in Market:" "Ex-Top-1:"]))
+              (str "Expected reactive Regimes & Stress summary strip; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Time in Market" "Ex-Top"]))))
+          (is (seq (at/visible-labels-matching ctx ["Ex Top 1 Winner" "Ex Top 3 Winners"]))
+              "Expected Outlier-Removal Stress rows in Regimes & Stress table"))
+        (finally
+          (at/stop-studio! ctx))))))
+
 (defn -main [& _args]
   (let [{:keys [fail error]} (run-tests 'plumbline.at.studio-acceptance-test)]
     (when (pos? (+ (or fail 0) (or error 0)))
