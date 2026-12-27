@@ -9,8 +9,57 @@ Built on [`gavmor/cljn-cosmo`](https://github.com/gavmor/cljn-cosmo) (kit `0.4.7
 - **Central-Bank FX Rates** — 46 currencies (ECB / Fed / BoC / IMF since 1971) with EUR triangulation and historical timeseries export
 - **ISIN Resolver** — ISO-6166 Luhn-validated ISIN ↔ OpenFIGI ↔ per-MIC tickers and venue currencies, plus non-fatal `:venue-derived` fallback for EU sovereign/corporate bonds & structured products
 - **Wave 3 Risk Core (`O6`) & Wave 4 Excursion Forensics (`O7`)** — ATR/trailing stops, 1R risk sizing, overnight gap-concentration audit, Stop Ablation, MAE/MFE Scatter, single-pass MAE Stop-Sweep with E6 stateful `Verify Stop` Two-Pass Guard, E-Ratio horizons, and zero-FFI Trade Replay & Leak Reel
+- **Wave 5 Validation Suite (`O8`) & Wave 6 ORB + Column Cruncher (`O9`)** — Rolling/anchored Walk-Forward Analysis (WFA + WFE), Parameter Plateau stability, deterministic Monte Carlo (`safe-f` & ruin), Regime curves, Outlier-Removal sensitivity, DST-safe Opening Range Breakouts (`orb`), structural `OR Low` / `OR Mid` stops with `:skipped-invalid-stop` adverse gap guard, 14-column causal Entry Feature Column Cruncher (Spearman ρ, Welch `t` vs. HLZ hurdle, H1→H2 split stability), AST `:expr` rule synthesis with `±10% IQR` cliff checks, and two-pass stateful `Verify Filter`
 
 Both binaries run out of the box with **no API token** in **OFFLINE SAMPLE** mode, routing sample wire fixtures through the exact same `plumbline.core.api` decoders and `plumbline.core.model` validators as live HTTPS.
+
+---
+
+## Tutorial Videos
+
+Both narrated story tutorials are 100% pure-GUI **Plumbline Studio** walkthroughs (zero CLI) recorded directly from live Dark-theme OpenGL sessions with 2nd-person voiceover. Click either poster to watch or download the HD MP4.
+
+### Episode 1 — *"The Stop That Lied"* (Waves 1–4: Explorer, MiFID II Tape, Risk Core, MAE Sweep & Verify Stop)
+
+[![Watch Episode 1 — The Stop That Lied](docs/videos/01-the-stop-that-lied-poster.png)](docs/videos/01-the-stop-that-lied.mp4)
+
+> **[Watch / Download MP4 (`2:40`, `8.2 MB`, 1280×920 @ 30fps)](docs/videos/01-the-stop-that-lied.mp4)** · **[Direct Raw MP4](https://github.com/gavmor/sparcero-workbench/raw/main/docs/videos/01-the-stop-that-lied.mp4)**
+
+<details>
+<summary>Episode 1 Story Beats (0:00 – 2:40)</summary>
+
+| Timestamp | Act | What You Do |
+| :--- | :--- | :--- |
+| `0:00 – 0:08` | **Opening** | *"Every backtest tells a story. Here is how you cross-examine one in Plumbline Studio — before you risk real capital."* |
+| `0:08 – 0:40` | **Act I · The Idea** | Verify `SAP SE` (`DE0007164600`) in **Explorer**, read intraday XETRA swings (`185 → 168 EUR`) in **Charts**, and jump to `>= 50k EUR` institutional blocks on the **MiFID II Tape**. |
+| `0:40 – 1:20` | **Act II · Risk Discipline** | Run the naive no-stop backtest (`+3.65%` hiding `-1.90%` DD), open **Risk Core** to add a `2.0x ATR` stop + `1% R` sizing (cutting DD 4× to `-0.46%` and surfacing the `12.5%` overnight gap audit), then check **Stop Ablation**. |
+| `1:20 – 1:48` | **Act III · The Mirage** | Inspect **MAE Scatter** (`Win MAE p90 = 0.36 ATR` vs `2.0x` stop), then open **Stop Sweep** where the blue shortcut curve promises **`+1.28 ATR`** at a tighter `k = 1.50 ATR`. |
+| `1:48 – 2:05` | **Act IV · The Reveal** | Click **`Verify Stop`** — Plumbline's full stateful re-backtest drops reality straight down to **`+0.65 ATR`** (**`-0.63 ATR` mirage**, `ReEntry?=1`). |
+| `2:05 – 2:28` | **Act V · The Crime Scene** | Open the forensic **Trade Log**, click **`Inspect #1`**, and walk through **Trade Replay** (`Entry 173.97 → +0.40 ATR → Stop 171.05`, `MAE 2.02 ATR`). |
+| `2:28 – 2:40` | **Closing** | *"Test the story before you trade the chart."* |
+
+</details>
+
+### Episode 2 — *"The First Fifteen Minutes"* (Wave 6 / `O9`: Opening Range Breakouts, Structural `OR Low` Stops & Column Cruncher)
+
+[![Watch Episode 2 — The First Fifteen Minutes](docs/videos/02-the-first-fifteen-minutes-poster.png)](docs/videos/02-the-first-fifteen-minutes.mp4)
+
+> **[Watch / Download MP4 (`3:35`, `12 MB`, 1280×920 @ 30fps)](docs/videos/02-the-first-fifteen-minutes.mp4)** · **[Direct Raw MP4](https://github.com/gavmor/sparcero-workbench/raw/main/docs/videos/02-the-first-fifteen-minutes.mp4)**
+
+<details>
+<summary>Episode 2 Story Beats (0:00 – 3:35)</summary>
+
+| Timestamp | Act | What You Do |
+| :--- | :--- | :--- |
+| `0:00 – 0:10` | **Opening** | *"Everyone says: just filter out your losing trades. Here's how you build an Opening Range Breakout, and stress-test every entry filter, in Plumbline Studio."* |
+| `0:10 – 0:50` | **Act I · Day-0 Honesty & Multi-Day ORB** | Select **`orb`** on single-session `SAP SE` to see bounded `OR Min` / `Min Gap %` / `Min RVOL` controls and the honest `[:prior/none]` warning, then load a 22-session XETRA intraday CSV (`21` raw breakouts, `+2.06%`, `-5.26%` DD). |
+| `0:50 – 1:39` | **Act II · Structural `OR Low` Stop & ISO UTC Audit** | Open **Risk Core**, select structural **`OR Low`** + **`Risk % (1R)`** sizing (numeric stop & Phantom ATR inputs vanish; DD drops 6× to `-0.85%`, PF hits `1.73`, and 1 adverse gap-open is safely skipped via `:skipped-invalid-stop`), then inspect causal Day-2+ ISO UTC fills in the **Trade Log**. |
+| `1:39 – 2:10` | **Act III · 14-Column Feature Cruncher** | Open **`Column Cruncher (O9)`** to rank all 14 causal entry features by Spearman ρ, Welch `t` vs. HLZ multiple-testing hurdle (`2.91`), and H1→H2 split stability (`:rvol` tops the board stepping from `-1.09R` to `+1.76R`). |
+| `2:10 – 3:03` | **Act IV · Shortcut vs. Stateful Reality** | Click **`Exclude Worst`** for the instant **`Before vs After (In-Sample Shortcut)`** (`+278.89 → +459.70 EUR`, `Avg R +0.64R`, `[:gt :rvol 0.49]`, `±10% IQR` cliff check), then click **`Verify Filter`** to desugar `orb` → `:expr` and prove **`Verified Stateful Reality`** (`+463.22 EUR`, `15` trades, `unlocked +0`, `DoF 4`). |
+| `3:03 – 3:22` | **Act V · Zero-NaN Honesty** | Return to single-session Day-0 `SAP SE` and select `:gap-pct` — Plumbline reports `0 valid / 2 missing` (`requires >= 2 sessions`) and cleanly disables `Exclude Worst` and `Keep Top` with zero `NaN`s. |
+| `3:22 – 3:35` | **Closing** | *"Crunch the features. Verify the filter. Never trade a shortcut."* |
+
+</details>
 
 ---
 
@@ -36,8 +85,8 @@ SAP SE (`DE0007164600`, `XETR`) microsecond transaction tape with `Venue`, `Segm
 
 ![Plumbline Studio — Microsecond MiFID II Transaction Tape](docs/screenshots/studio-tape.png)
 
-### 5. Backtesting Workbench, Risk Core (`O6`), & Excursion Forensics (`O7`)
-Single-pass backtester defaulting to next-bar open execution (`Fill Timing`: `Next Open` vs `Same Close (Legacy)`), timeframe-aware Sharpe annualization, collapsible **Risk Core** (`Stop: ATR`, `Sizing: Risk % (1R)`, overnight gap-concentration audit), **Stop Ablation**, **Excursion & Sweep** (`MAE Scatter`, analytical `Stop Sweep`, `Verify Stop` Two-Pass Guard, `E-Ratio`), **Trade Replay** & Leak Reel, inline **Local Data (CSV/JSONL)** loader, toggleable 5-stage `imnodes` pipeline graph, and `.edn` export.
+### 5. Backtesting Workbench, Risk Core (`O6`), Excursion Forensics (`O7`), Validation (`O8`) & Column Cruncher (`O9`)
+Single-pass backtester defaulting to next-bar open execution (`Fill Timing`: `Next Open` vs `Same Close (Legacy)`), timeframe-aware Sharpe annualization, collapsible **Risk Core** (`Stop: ATR / Trailing ATR / OR Low / OR Mid`, `Sizing: Risk % (1R)`, overnight gap-concentration & `:skipped-invalid-stop` audits), **Stop Ablation**, **Excursion & Sweep** (`MAE Scatter`, analytical `Stop Sweep`, `Verify Stop` Two-Pass Guard, `E-Ratio`), **Trade Replay** & Leak Reel, **Validation (O8)** (`WFA`, `Monte Carlo`, `Plateau`, `Regimes`), **Column Cruncher (O9)** (14-column causal ranking, `Exclude Worst` / `Keep Top` shortcut + `Verify Filter` stateful diff), inline **Local Data (CSV/JSONL)** loader, toggleable 5-stage `imnodes` pipeline graph, and `.edn` export.
 
 ![Plumbline Studio — Backtest Workbench & Forensics](docs/screenshots/studio-backtest.png)
 
@@ -62,21 +111,24 @@ One-click Light/Dark palette switch synced across Dear ImGui, ImPlot, and imnode
 4. **Risk Core, Stop Ablation & Excursion Forensics (`O6` / `O7`)**
    Cross-examine trading strategies with ATR/trailing stops, 1R position sizing, automatic overnight gap-concentration audits, Stop Ablation, MAE/MFE Stop-Sweeps with stateful `Verify Stop` (Two-Pass Guard), E-Ratio horizons, and Trade Replay directly in **Plumbline Studio** or headlessly via `plumbline-cli backtest --stop-atr 2.0 --risk-r 0.01 --mae-sweep 0.5,1,1.5,2 --verify-stop-k 1.5`.
 
-5. **Multi-Currency FX-Hedged vs. Unhedged PnL Attribution**
+5. **Out-of-Sample Validation, ORB & Entry Feature Column Cruncher (`O8` / `O9`)**
+   Run Walk-Forward Analysis (`--wfa`), Monte Carlo (`--mc-runs 1000`), Parameter Plateau stability, DST-safe Opening Range Breakouts (`--strategy orb --or-minutes 15 --stop-or low`), and 14-column entry feature crunching with stateful filter verification (`--crunch --crunch-col rvol --prune-worst --verify-filter`) in Studio or CLI.
+
+6. **Multi-Currency FX-Hedged vs. Unhedged PnL Attribution**
    Toggling **FX Hedged** in Studio (or `--fx-hedged` in CLI) locks entry FX versus marking proceeds at spot FX, isolating pure equity return from currency drift on EUR-based UK/US portfolios.
 
-6. **Air-Gapped Research via Watchlist Sync & Frozen Snapshots**
+7. **Air-Gapped Research via Watchlist Sync & Frozen Snapshots**
    `SPARCERO_API_TOKEN=... plumbline-cli sync --watchlist watchlist.edn --cache-dir data/cache` fetches MiFID II quotes/candles, US IEX midquotes, and FX rates concurrently with conditional `ETag` / `If-None-Match` (`304 Not Modified`) caching and writes a self-contained `latest-snapshot.edn` for offline replay.
 
-7. **Single-Sourced Acceptance Testing (`kit.scenarios` + `kit.ui-facade` + `:ui/test-driver`)**
-   Both APEs bundle a 96-scenario `kit.scenarios` catalog (`plumbline-cli scenarios`, covering core transport/market/experiment, 24 practitioner-podcast `pod/` scenarios, 24 `wave1/`, 6 `wave2/`, 10 `wave3/`, and 10 `wave4/` scenarios). Studio surfaces are projected as pure `kit.ui-facade` data checked by host-`jank` observation laws and verified end-to-end in CI on a renderless `:ui/test-driver` null backend (`studio-acceptance-linux`).
+8. **Single-Sourced Acceptance Testing (`kit.scenarios` + `kit.ui-facade` + `:ui/test-driver`)**
+   Both APEs bundle a 116-scenario `kit.scenarios` catalog (`plumbline-cli scenarios`, covering core transport/market/experiment, 24 practitioner-podcast `pod/` scenarios, 24 `wave1/`, 10 `wave2/`, 6 `wave3/`, 10 `wave4/`, 10 `wave5/`, and 10 `wave6/` scenarios). Studio surfaces are projected as pure `kit.ui-facade` data checked by host-`jank` observation laws and verified end-to-end in CI on a renderless `:ui/test-driver` null backend (`studio-acceptance-linux`).
 
 ---
 
 ## Quickstart (No API Token Required)
 
 ```sh
-# 1. Run UI facade gate + 328 host jank unit/law/scenario tests
+# 1. Run UI facade gate + 379 host jank unit/law/scenario tests
 lein cosmo check-ui-facade . src
 jank --module-path src:test:/path/to/cljn-cosmo/src run-main plumbline.test-runner
 
@@ -85,14 +137,15 @@ lein cosmo build .
 
 # 3. CLI commands (offline sample mode)
 sh ./target/plumbline-cli.com scenarios
-sh ./target/plumbline-cli.com scenarios --filter wave4/
+sh ./target/plumbline-cli.com scenarios --filter wave6/
 sh ./target/plumbline-cli.com scenarios --gaps
 sh ./target/plumbline-cli.com resolve DE0007164600
 sh ./target/plumbline-cli.com prices --isins DE0001102580 --base EUR
 sh ./target/plumbline-cli.com export candles --isin DE0007164600 --mic XETR --range 30d --format csv
 sh ./target/plumbline-cli.com export transactions --isin DE0007164600 --mic XETR --format csv
 sh ./target/plumbline-cli.com export fx-history --pair EUR/GBP --start 2025-12-24 --end 2025-12-26 --format csv
-sh ./target/plumbline-cli.com backtest --strategy sma --fast 4 --slow 12 --stop-atr 2.0 --risk-r 0.01 --mae-sweep 0.5,1.0,1.5,2.0
+sh ./target/plumbline-cli.com backtest --strategy sma --fast 4 --slow 12 --stop-atr 2.0 --risk-pct 1.0 --mae-sweep 0.5,1.0,1.5,2.0
+sh ./target/plumbline-cli.com backtest --strategy orb --or-minutes 15 --stop-or low --risk-pct 1.0 --crunch --prune-worst --verify-filter
 
 # 4. Launch Plumbline Studio (optional startup env overrides)
 sh ./target/plumbline-studio.com
@@ -123,6 +176,8 @@ SPARCERO_API_TOKEN=your_key sh ./target/plumbline-studio.com
 - [RFC: `cljn-cosmo` `ImGuiListClipper` C++ FFI](docs/adr/2026-12-25-rfc-imgui-list-clipper-ffi.md)
 - [Wave 3 ADR (`O6`: Risk Core & Stop Ablation)](docs/adr/2026-12-26-wave-3-o6-backtest-risk-core.md) & [Wave 3 Gherkin Spec](docs/specs/wave-3-o6.feature)
 - [Wave 4 ADR (`O7`: Excursion Diagnostics & Trade Replay)](docs/adr/2026-12-26-wave-4-o7-excursion-diagnostics.md) & [Wave 4 Gherkin Spec](docs/specs/wave-4-o7.feature)
+- [Wave 5 ADR (`O8`: Walk-Forward, Monte Carlo & Plateau Validation)](docs/adr/2026-12-27-wave-5-o8-validation-suite.md) & [Wave 5 Gherkin Spec](docs/specs/wave-5-o8.feature)
+- [Wave 6 ADR (`O9`: ORB Session Primitives & Column Cruncher)](docs/adr/2026-12-27-wave-6-o9-orb-and-column-cruncher.md), [RFC: ORB Structural Stops](docs/adr/2026-12-27-rfc-orb-structural-stops.md), [RFC: Cruncher `:expr` Synthesis & Verify Filter](docs/adr/2026-12-27-rfc-cruncher-expr-synthesis-and-verify-filter.md), & [Wave 6 Gherkin Spec](docs/specs/wave-6-o9.feature)
 - [GOOS Blind Probe & Triage Report (`M1`–`M7`)](docs/wip-probe-report.md)
 - [Empirical Audit: Live Sparcero APIs & HN #50987780](docs/empirical-audit-s1-s3.md)
 - [Solution Prioritization 2×2 Roadmap](docs/solution-prioritization.md)
