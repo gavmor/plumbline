@@ -17,7 +17,9 @@
    docs/podcast-gaps.md (numbered Gaps 1-19)."
   (:include "cmath")
   (:require [sparcero.core.api :as api]
+            [sparcero.core.experiment :as exp]
             [sparcero.core.model :as m]
+            [sparcero.core.result :as r]
             [sparcero.core.sample-data :as sample]
             [sparcero.core.transport-sm :as sm]))
 
@@ -151,9 +153,8 @@
 
    {:name      "pod/lyop-e103-mae-mfe-and-atr-normalization"
     :source    "LYoP E103 (03:53-06:33, 15:10) — Dave & Michael: $10->$9->$12->$11 MAE/MFE normalized by ATR"
-    :status    :gap
-    :gaps      [{:id 2 :code :gap/mae-mfe-and-atr-normalization
-                 :summary "No per-trade :mae / :mfe / :atr-at-entry excursion tracking (Wilder ATR added in O6)"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/set-candles :candles (mae-mfe-literal-candles)}
@@ -161,15 +162,24 @@
                 {:type :exp/set-strategy
                  :strategy {:name :expr :buy [:lte :c 10.0] :sell [:gte :c 11.0] :params {}}}
                 {:type :exp/run}]
-    ;; GAP #2: trade profits on $10->$11 path, but :mae (-1.0), :mfe (+2.0), and :atr-at-entry are absent
+    ;; REPRESENTABLE (Wave 4 O7 closed Gap #2): $10 -> $9 trough -> $12 peak -> $11 exit
+    ;; with frozen causal prev-atr = 0.4 -> MAE = 2.5 ATR, MFE = 5.0 ATR, giveback = 2.5 ATR, exit-eff = 0.5
     :expect    (fn [s]
-                 (let [[entry exit] (get-in s [:last-result :trades])]
+                 (let [[entry exit] (get-in s [:last-result :trades])
+                       ae           (:atr-excursion exit)]
                    (and (= :buy (:side entry))
                         (= :sell (:side exit))
                         (pos? (:pnl exit))
-                        (nil? (:mae exit))
-                        (nil? (:mfe exit))
-                        (nil? (:atr-at-entry entry)))))}
+                        (< (cpp/fabs (- 9.0 (double (:min-px exit)))) 1e-6)
+                        (< (cpp/fabs (- 12.0 (double (:max-px exit)))) 1e-6)
+                        (< (cpp/fabs (- 10.0 (double (:mae-pct exit)))) 1e-6)
+                        (< (cpp/fabs (- 20.0 (double (:mfe-pct exit)))) 1e-6)
+                        (< (cpp/fabs (- 0.5 (double (:exit-eff exit)))) 1e-6)
+                        (map? ae)
+                        (< (cpp/fabs (- 0.4 (double (:entry-atr ae)))) 1e-6)
+                        (< (cpp/fabs (- 2.5 (double (:mae-atr ae)))) 1e-6)
+                        (< (cpp/fabs (- 5.0 (double (:mfe-atr ae)))) 1e-6)
+                        (< (cpp/fabs (- 2.5 (double (:giveback-atr ae)))) 1e-6))))}
 
    {:name      "pod/lyop-e103-phantom-stop-volatility-sizing"
     :source    "LYoP E103 (11:39-16:33) — Dave: size by 1-ATR stop risk without enforcing stop during playout"
@@ -197,19 +207,28 @@
 
    {:name      "pod/lyop-e103-mae-stop-sweep-shortcut"
     :source    "LYoP E103 (22:35-24:53) — Dave: single-pass MAE stop-sweep report (Profit, % Stopped, Win Rate)"
-    :status    :gap
-    :gaps      [{:id 8 :code :gap/single-pass-mae-stop-sweep
-                 :summary "No post-run MAE stop-sweep report projecting Profit/%Stopped/WinRate vs stop distance"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
                 {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
                 {:type :exp/run}]
-    ;; GAP #8: baseline runs cleanly, but :mae-stop-sweep projection is not yet produced
+    ;; REPRESENTABLE (Wave 4 O7 closed Gap #8): single-pass mae-stop-sweep over baseline trades
+    ;; flags k < 0.50 as :slippage-distorted?, preserves monotonic % stopped, and identifies plateau
     :expect    (fn [s]
-                 (let [res (:last-result s)]
+                 (let [res       (:last-result s)
+                       sweep-res (exp/mae-stop-sweep (:trades res)
+                                                     [[:atr 0.25] [:atr 0.5] [:atr 1.0] [:atr 2.0] [:atr 3.0]])]
                    (and (pos? (get-in res [:kpis :trade-count]))
-                        (nil? (:mae-stop-sweep res)))))}
+                        (r/ok? sweep-res)
+                        (let [{:keys [rows]} (second sweep-res)
+                              pcts (mapv :pct-stopped rows)]
+                          (and (= 5 (count rows))
+                               (true? (:slippage-distorted? (first rows)))
+                               (false? (:slippage-distorted? (second rows)))
+                               (every? (fn [[a b]] (>= (double a) (double b)))
+                                       (partition 2 1 pcts)))))))}
 
    {:name      "pod/lyop-e103-slippage-stress-monotonicity"
     :source    "LYoP E103 (24:53-25:42) — Dave & Michael: tight-stop / generous slippage stress test"
@@ -258,9 +277,8 @@
 
    {:name      "pod/lyop-e103-excursion-timestamps-ordering"
     :source    "LYoP E103 (36:47-39:16, 40:27) — Dave: scalar MAE/MFE lack timestamps for stop-vs-target ordering"
-    :status    :gap
-    :gaps      [{:id 3 :code :gap/excursion-timestamps-and-scale-in-window
-                 :summary "No :mae-t-sec / :mfe-t-sec timestamps or early scale-in window excursion columns"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/set-candles :candles (mae-mfe-literal-candles)}
@@ -268,12 +286,14 @@
                 {:type :exp/set-strategy
                  :strategy {:name :expr :buy [:lte :c 10.0] :sell [:gte :c 11.0] :params {}}}
                 {:type :exp/run}]
-    ;; GAP #3: closed trade has no :mae-t-sec or :mfe-t-sec to establish which excursion occurred first
+    ;; REPRESENTABLE (Wave 4 O7 closed Gap #3): MAE occurs on bar 1 (t=1797900300) strictly before MFE on bar 2 (t=1797900600)
     :expect    (fn [s]
                  (let [exit (second (get-in s [:last-result :trades]))]
                    (and (= :sell (:side exit))
-                        (nil? (:mae-t-sec exit))
-                        (nil? (:mfe-t-sec exit)))))}
+                        (= 1 (:mae-bar-idx exit))
+                        (= 2 (:mfe-bar-idx exit))
+                        (= :mae-first (:excursion-order exit))
+                        (< (double (:mae-t-sec exit)) (double (:mfe-t-sec exit))))))}
 
    ;; === Line Your Own Pockets E52: Running Out of Buying Power (41:37) ===
 

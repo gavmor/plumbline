@@ -195,9 +195,31 @@
   (select-combo! ctx "Sizing" sizing-kind 3))
 
 (defn select-lower-view!
-  "Switches the Backtest lower analysis view ('Drawdown', 'Exit Audit', 'Trade Log', 'Stop Ablation')."
+  "Switches the Backtest lower analysis view ('Drawdown', 'Exit Audit', 'Trade Log', 'Stop Ablation', 'Excursion & Sweep', 'Trade Replay')."
   [ctx view-label]
   (select-combo! ctx "Lower View" view-label 3))
+
+(defn select-excursion-subview!
+  "Switches the Excursion & Sweep sub-view ('MAE Scatter', 'MFE Giveback', 'Stop Sweep', 'E-Ratio')."
+  [ctx subview-label]
+  (select-combo! ctx "Sub-View" subview-label 3))
+
+(defn verify-stop!
+  "Clicks 'Verify Stop' to run the E6 stateful Shortcut-vs-Reality Diff."
+  [ctx]
+  (click! ctx "Verify Stop")
+  (step! ctx 3))
+
+(defn select-leak-reel!
+  "Switches the Trade Replay Leak Reel filter ('All', 'Worst MAE', 'Round-Trippers', 'Stopped-Then-Ran', 'Ambiguous')."
+  [ctx filter-label]
+  (select-combo! ctx "Leak Reel" filter-label 3))
+
+(defn inspect-trade-row!
+  "Clicks the Trade Log's 1-click Inspect action for closed trade index `idx`."
+  [ctx idx]
+  (click! ctx (str "Inspect #" (inc (long idx))))
+  (step! ctx 3))
 
 (defn screenshot!
   "Captures the current OpenGL framebuffer to PNG (or returns :err under :null backend)."

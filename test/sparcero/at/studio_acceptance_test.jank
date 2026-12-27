@@ -354,6 +354,51 @@
         (finally
           (at/stop-studio! ctx))))))
 
+(deftest o7-excursion-sweep-and-trade-replay-test
+  (testing "Wave 4 (O7): Backtest Lower View exposes Excursion & Sweep (Heat Budget, Verify Stop E6 diff, sub-views) and 1-click Trade Log Inspect -> Trade Replay with zero new C++ FFI"
+    (let [ctx (at/start-studio! {:mock? true})]
+      (try
+        (at/open-tab! ctx :backtest)
+        (testing "Excursion & Sweep shows Sub-View, Sweep k, Verify Stop, Live Heat Budget, and runs E6 Shortcut-vs-Reality Diff"
+          (at/select-lower-view! ctx "Excursion & Sweep")
+          (let [labels (at/visible-labels ctx)]
+            (is (contains? labels "Sub-View") "Expected Sub-View selector in Excursion & Sweep")
+            (is (contains? labels "Sweep k") "Expected linked Sweep k slider in Excursion & Sweep")
+            (is (contains? labels "Verify Stop") "Expected Verify Stop button in Excursion & Sweep")
+            (is (seq (at/visible-labels-matching ctx ["Heat Budget: Win MAE"]))
+                (str "Expected Live Heat Budget strip; got: "
+                     (pr-str (at/visible-labels-matching ctx ["Heat Budget"])))))
+          (at/select-excursion-subview! ctx "Stop Sweep")
+          (at/verify-stop! ctx)
+          (is (seq (at/visible-labels-matching ctx ["Verified [:atr"]))
+              (str "Expected Shortcut-vs-Reality Diff after clicking Verify Stop; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Verified"]))))
+          (at/select-excursion-subview! ctx "E-Ratio")
+          (is (contains? (at/visible-labels ctx) "Sub-View")
+              "Expected E-Ratio sub-view to render cleanly"))
+
+        (testing "Trade Log 1-click Inspect jumps straight to Trade Replay with Leak Reel and Trade Anatomy"
+          (at/select-lower-view! ctx "Trade Log")
+          (is (contains? (at/visible-labels ctx) "Trade Filter")
+              "Expected Trade Filter in Trade Log")
+          (at/inspect-trade-row! ctx 0)
+          (let [labels (at/visible-labels ctx)]
+            (is (contains? labels "Leak Reel")
+                (str "Expected Trade Log Inspect to jump into Trade Replay (Leak Reel visible); got: "
+                     (pr-str labels)))
+            (is (contains? labels "< Prev") "Expected < Prev button in Trade Replay")
+            (is (contains? labels "Next >") "Expected Next > button in Trade Replay")
+            (is (contains? labels "Pad") "Expected Pad control in Trade Replay")
+            (is (contains? labels "Show k ATR") "Expected Show k ATR toggle in Trade Replay")
+            (is (seq (at/visible-labels-matching ctx ["Trade #1 | Entry"]))
+                (str "Expected Trade #1 anatomy strip in Trade Replay; got: "
+                     (pr-str (at/visible-labels-matching ctx ["Trade #"])))))
+          (at/select-leak-reel! ctx "Worst MAE")
+          (is (contains? (at/visible-labels ctx) "Leak Reel")
+              "Expected Worst MAE Leak Reel filter to render cleanly"))
+        (finally
+          (at/stop-studio! ctx))))))
+
 (defn -main [& _args]
   (let [{:keys [fail error]} (run-tests 'sparcero.at.studio-acceptance-test)]
     (when (pos? (+ (or fail 0) (or error 0)))

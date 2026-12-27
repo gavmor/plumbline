@@ -48,8 +48,10 @@
   (println "                        [--target-r N] [--risk-pct N] [--phantom-atr N] [--max-notional-pct N]")
   (println "                        [--max-hold-bars N] [--eod-flat XETR|XLON|1000] [--atr-win 14]")
   (println "                        [--ablate-stops | --n-bar-ladder 1,2,3,5,10]")
+  (println "                        [--mae-sweep 0.5,1,1.5,2,3] [--verify-stop-k 1.5]")
+  (println "                        [--e-ratio-horizons 1,3,5,10,20] [--fragility-audit]")
   (println "                        [--csv <path> | --jsonl <path> | --snapshot <path> | --data <path>]")
-  (println "                        [--ccy EUR|USD|GBP] [--out results/out.edn] [--include-curves]"))
+  (println "                        [--ccy EUR|USD|GBP] [--out results/out.edn] [--edn] [--include-curves]"))
 
 ;; ---------- Shared Monoidal Warning Printer ----------
 
@@ -686,8 +688,22 @@
       (r/err :invalid-ladder :n-bar-ladder "Expected comma-separated positive integers, e.g. 1,2,3,5,10")
       (let [nums (mapv #(long (cpp/std.atoi %)) parts)]
         (if (some #(<= % 0) nums)
-          (r/err :invalid-ladder :n-bar-ladder (str "All --n-bar-ladder horizons must be positive integers: " s))
+          (r/err :invalid-ladder :n-bar-ladder (str "All horizons must be positive integers: " s))
           (r/ok nums))))))
+
+(defn- parse-mae-sweep-specs [s]
+  (let [parts (remove str/blank? (map str/trim (str/split (str s) #",")))]
+    (if (empty? parts)
+      (r/err :invalid-mae-sweep :mae-sweep "Expected comma-separated positive ATR multiples, e.g. 0.5,1,1.5,2,3")
+      (let [specs (mapv (fn [p]
+                          (let [d (m/parse-double-str p)]
+                            [:atr d]))
+                        parts)]
+        (r/validate-all (map exp/validate-atr-stop-spec) specs)))))
+
+(defn- parse-verify-stop-spec [s]
+  (let [d (m/parse-double-str (str/trim (str s)))]
+    (exp/validate-atr-stop-spec [:atr d])))
 
 (defn- print-ladder-summary! [{:keys [stop-spec rows]}]
   (println (str "N-Bar Entry Edge Ladder (neutral Phantom 1R=" (pr-str stop-spec) ", no stops/targets)"))
@@ -706,8 +722,119 @@
                     (format "-{:.2f}%" (double (or max-drawdown-pct 0.0)))])
                  rows))))
 
+(defn- print-o7-summaries! [{:keys [excursion-summary mae-sweep verified-stop e-ratio fragility-audit]}]
+  (when excursion-summary
+    (let [{:keys [excursion-valid-n mean-mae-atr mean-mfe-atr lifetime-mfe-mae-ratio
+                  winner-mae-p50 winner-mae-p90 median-exit-eff ambig-order-count low-n-warning?]} excursion-summary]
+      (println (str "\nExcursion Summary (N=" excursion-valid-n
+                    (when low-n-warning? " LOW-N<30")
+                    ", ambig=" ambig-order-count "): "
+                    "MeanMAE=" (fmt-opt-num "{:.2f}" mean-mae-atr) " ATR"
+                    " | MeanMFE=" (fmt-opt-num "{:.2f}" mean-mfe-atr) " ATR"
+                    " | Lifetime MFE/MAE=" (fmt-opt-num "{:.2f}" lifetime-mfe-mae-ratio)
+                    " | WinMAE p50/p90=" (fmt-opt-num "{:.2f}" winner-mae-p50) "/" (fmt-opt-num "{:.2f}" winner-mae-p90)
+                    " | MedExitEff=" (fmt-opt-num "{:.0f}%" (when median-exit-eff (* 100.0 median-exit-eff)))))))
+  (when mae-sweep
+    (println (str "\nMAE Stop-Sweep (N=" (:n-trades mae-sweep)
+                  (when (:plateau-lo mae-sweep)
+                    (format ", Plateau=[{:.2f}, {:.2f}] ATR"
+                            (double (:plateau-lo mae-sweep)) (double (:plateau-hi mae-sweep))))
+                  "):"))
+    (println (fmt/format-table
+              ["STOP" "TOT ATR" "EXP ATR" "WIN %" "STOPPED %" "CHOKED %" "AMBIG" "NOTE"]
+              (map (fn [{:keys [k total-profit-atr expectancy-atr win-rate-pct
+                                pct-stopped pct-winners-choked ambiguous-hits slippage-distorted?]}]
+                     [(format "{:.2f} ATR" (double k))
+                      (format "{:+.2f}" (double total-profit-atr))
+                      (fmt-opt-num "{:+.3f}" expectancy-atr)
+                      (fmt-opt-num "{:.1f}%" win-rate-pct)
+                      (format "{:.1f}%" (double pct-stopped))
+                      (format "{:.1f}%" (double pct-winners-choked))
+                      (str (long ambiguous-hits))
+                      (if slippage-distorted? "SLIPPAGE-DISTORTED" "")])
+                   (:rows mae-sweep)))))
+  (when verified-stop
+    (let [{:keys [stop-spec projected verified delta-expectancy-atr gap-drag-r reentry-trade-delta]} verified-stop]
+      (println (str "\nShortcut-vs-Reality Diff (" (pr-str stop-spec) "): "
+                    "Projected Exp=" (fmt-opt-num "{:+.3f}" (:expectancy-atr projected)) " ATR"
+                    " | Verified Exp=" (fmt-opt-num "{:+.3f}" (:expectancy-atr verified)) " ATR"
+                    " | Delta=" (fmt-opt-num "{:+.3f}" delta-expectancy-atr) " ATR"
+                    " | GapDrag=" (format "{:+.2f}R" (double (or gap-drag-r 0.0)))
+                    " | ReEntryΔ=" (long (or reentry-trade-delta 0))))))
+  (when e-ratio
+    (println "\nEntry E-Ratio(h) (Uncensored Forward Horizons vs. 1.0 Random Baseline):")
+    (println (fmt/format-table
+              ["H BARS" "N" "MEAN MFE" "MEAN MAE" "E-RATIO" "PATH EFF" "SAMPLE"]
+              (map (fn [{:keys [h n mean-mfe-atr mean-mae-atr e-ratio path-efficiency low-n-warning? critical-n?]}]
+                     [(str h)
+                      (str n)
+                      (fmt-opt-num "{:.3f}" mean-mfe-atr)
+                      (fmt-opt-num "{:.3f}" mean-mae-atr)
+                      (fmt-opt-num "{:.2f}" e-ratio)
+                      (fmt-opt-num "{:.2f}" path-efficiency)
+                      (cond critical-n? "CRIT<15" low-n-warning? "LOW<30" :else "OK")])
+                   (:rows e-ratio)))))
+  (when fragility-audit
+    (let [{:keys [baseline without-top-1 without-top-3 without-top-5
+                  round-tripper-count round-tripper-giveback-atr
+                  stopped-then-ran-count stopped-then-ran-pct]} fragility-audit]
+      (println (str "\nFragility & Forensic Audit: Round-Trippers=" round-tripper-count
+                    " (giveback=" (format "{:.2f}" (double round-tripper-giveback-atr)) " ATR)"
+                    " | Stopped-Then-Ran=" stopped-then-ran-count
+                    " (" (format "{:.1f}%" (double stopped-then-ran-pct)) ")"))
+      (println (fmt/format-table
+                ["SLICE" "N" "TOTAL PNL" "AVG PNL" "TOTAL R" "AVG R"]
+                (map (fn [[lbl m]]
+                       [lbl
+                        (str (:remaining-n m))
+                        (format "{:+.2f}" (double (:total-pnl m)))
+                        (fmt-opt-num "{:+.2f}" (:avg-pnl m))
+                        (fmt-opt-num "{:+.2f}R" (:total-r m))
+                        (fmt-opt-num "{:+.2f}R" (:avg-r m))])
+                     [["Baseline" baseline]
+                      ["Excl Top-1" without-top-1]
+                      ["Excl Top-3" without-top-3]
+                      ["Excl Top-5" without-top-5]]))))))
+
+(defn- attach-o7-diagnostics
+  "Runs requested Wave 4 (O7) CLI analyzers against completed hypothesis result."
+  [opts spec candles fx-rate-fn result-edn]
+  (let [trades (or (:trades result-edn)
+                   (:trades (first (:runs result-edn)))
+                   [])
+        steps
+        (cond-> (r/ok result-edn)
+          (:mae-sweep opts)
+          (r/rbind (fn [acc]
+                     (r/rbind (parse-mae-sweep-specs (:mae-sweep opts))
+                              (fn [k-specs]
+                                (r/rmap (exp/mae-stop-sweep trades k-specs)
+                                        #(assoc acc :mae-sweep %))))))
+
+          (:verify-stop-k opts)
+          (r/rbind (fn [acc]
+                     (r/rbind (parse-verify-stop-spec (:verify-stop-k opts))
+                              (fn [stop-spec]
+                                (r/rmap (exp/verify-mae-stop-k spec candles fx-rate-fn stop-spec)
+                                        #(assoc acc :verified-stop %))))))
+
+          (:e-ratio-horizons opts)
+          (r/rbind (fn [acc]
+                     (r/rbind (parse-ladder-horizons (:e-ratio-horizons opts))
+                              (fn [hs]
+                                (r/rmap (exp/compute-e-ratio candles trades hs)
+                                        #(assoc acc :e-ratio (dissoc % :per-trade-paths)))))))
+
+          (:fragility-audit opts)
+          (r/rbind (fn [acc]
+                     (r/rmap (exp/annotate-forensic-trades candles trades)
+                             (fn [{:keys [fragility-audit]}]
+                               (assoc acc :fragility-audit fragility-audit))))))]
+    steps))
+
 (defn- cmd-backtest [opts token cache-dir]
-  (let [now-sec (tx/now-epoch-sec)]
+  (let [now-sec  (tx/now-epoch-sec)
+        edn-out? (or (:edn opts) (= "edn" (:format opts)))]
     (cond
       (:ablate-stops opts)
       (let [outcome (r/rbind (load-backtest-spec opts)
@@ -720,7 +847,7 @@
          (fn [abl-edn]
            (when-let [out-path (:out opts)]
              (cache/write-edn-file! out-path abl-edn))
-           (if (= "edn" (:format opts))
+           (if edn-out?
              (println (pr-str abl-edn))
              (print-ablation-summary! abl-edn))
            (exit! 0))
@@ -739,7 +866,7 @@
          (fn [lad-edn]
            (when-let [out-path (:out opts)]
              (cache/write-edn-file! out-path lad-edn))
-           (if (= "edn" (:format opts))
+           (if edn-out?
              (println (pr-str lad-edn))
              (print-ladder-summary! lad-edn))
            (exit! 0))
@@ -750,19 +877,24 @@
                              (fn [spec]
                                (r/rbind (resolve-backtest-data spec opts token cache-dir)
                                         (fn [{:keys [provenance candles fx-rate-fn]}]
-                                          (exp/run-hypothesis
-                                           spec provenance candles fx-rate-fn
-                                           {:include-curves? (boolean (:include-curves opts))
-                                            :run-at          (long now-sec)
-                                            :run-id          (str (:hypothesis/id spec) "-" (long now-sec))})))))]
+                                          (r/rbind
+                                           (exp/run-hypothesis
+                                            spec provenance candles fx-rate-fn
+                                            {:include-curves? (boolean (:include-curves opts))
+                                             :run-at          (long now-sec)
+                                             :run-id          (str (:hypothesis/id spec) "-" (long now-sec))})
+                                           (fn [res-edn]
+                                             (attach-o7-diagnostics opts spec candles fx-rate-fn res-edn)))))))]
         (r/reither
          print-error-and-exit!
          (fn [result-edn]
            (when-let [out-path (:out opts)]
              (cache/write-edn-file! out-path result-edn))
-           (if (= "edn" (:format opts))
+           (if edn-out?
              (println (pr-str result-edn))
-             (print-backtest-summary! result-edn))
+             (do
+               (print-backtest-summary! result-edn)
+               (print-o7-summaries! result-edn)))
            (let [passed? (if (:runs result-edn)
                            (:any-passed? result-edn)
                            (get-in result-edn [:verdict :passed?]))]
@@ -791,7 +923,7 @@
         :else         (exit! 1)))))
 
 (defn -main [& args]
-  (let [{:keys [cmd opts pos]} (fmt/parse-cli-args args #{:include-curves :fx-hedged :ablate-stops :gaps :help})
+  (let [{:keys [cmd opts pos]} (fmt/parse-cli-args args #{:include-curves :fx-hedged :ablate-stops :fragility-audit :edn :gaps :help})
         token     (tx/getenv-str "SPARCERO_API_TOKEN")
         cache-dir (or (:cache-dir opts) "data/cache")]
     (cond

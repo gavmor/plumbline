@@ -352,4 +352,194 @@
                                                            (approx= (get-in (second d-r) [:kpis :total-r]) (:total-r row) 1e-9)))))
                                               (map vector horizons (:rows (second lad-r))))))))]
       (check! "ablate-stops phantom promotion & 1R sizing parity holds across 20 random runs" true (:ok? res-abl))
-      (check! "n-bar-edge-ladder horizon parity holds across 15 random runs" true (:ok? res-lad)))))
+      (check! "n-bar-edge-ladder horizon parity holds across 15 random runs" true (:ok? res-lad)))
+
+    ;; ---------- Wave 4 (O7): Excursion Monoid & Laws #7-#12 Property Tests ----------
+    (let [exc-empty   (:empty bt/excursion-monoid)
+          exc-combine (:combine bt/excursion-monoid)
+          gen-exc-tr  (fn [seed]
+                        (let [[u1 s1] (next-rng seed)
+                              [u2 s2] (next-rng s1)
+                              [u3 s3] (next-rng s2)
+                              [u4 s4] (next-rng s3)
+                              valid?  (> u1 0.15)
+                              mae     (* 4.0 u2)
+                              mfe     (* 5.0 u3)
+                              gp      (- (* (+ mae mfe) u4) mae)
+                              ord     (if (< u1 0.35) :same-bar-ambig :mae-first)]
+                          [{:pnl             (* 100.0 gp)
+                            :excursion-order ord
+                            :exit-eff        (when (pos? mfe) (/ gp mfe))
+                            :atr-excursion   (when valid?
+                                               {:entry-atr     1.5
+                                                :mae-atr       mae
+                                                :mfe-atr       mfe
+                                                :gross-pnl-atr gp
+                                                :giveback-atr  (max 0.0 (- mfe gp))})}
+                           s4]))
+          gen-exc-3   (fn [seed]
+                        (let [[t1 s1] (gen-exc-tr seed)
+                              [t2 s2] (gen-exc-tr s1)
+                              [t3 s3] (gen-exc-tr s2)]
+                          [[(bt/trade->excursion t1)
+                            (bt/trade->excursion t2)
+                            (bt/trade->excursion t3)]
+                           s3]))
+          exc-approx= (fn [a b]
+                        (and (= (:excursion-valid-n a) (:excursion-valid-n b))
+                             (= (:skipped-zero-atr a) (:skipped-zero-atr b))
+                             (= (:ambig-order-count a) (:ambig-order-count b))
+                             (= (:worst-mae-atr a) (:worst-mae-atr b))
+                             (= (:best-mfe-atr a) (:best-mfe-atr b))
+                             (= (:winner-mae-atrs a) (:winner-mae-atrs b))
+                             (= (:exit-effs a) (:exit-effs b))
+                             (approx= (:mae-atr-sum a) (:mae-atr-sum b) 1e-9)
+                             (approx= (:mfe-atr-sum a) (:mfe-atr-sum b) 1e-9)
+                             (approx= (:giveback-atr-sum a) (:giveback-atr-sum b) 1e-9)))
+          res-exc-mon (check-all! "excursion-monoid identity & associativity"
+                                  100 1337 gen-exc-3
+                                  (fn [[a b c]]
+                                    (and (exc-approx= a (exc-combine exc-empty a))
+                                         (exc-approx= a (exc-combine a exc-empty))
+                                         (exc-approx= (exc-combine a (exc-combine b c))
+                                                      (exc-combine (exc-combine a b) c)))))
+          ;; Direction-total Law 7 check for BOTH :long and :short
+          short-exc   (bt/finalize-trade-excursion
+                       {:direction     :short
+                        :entry-bar-idx 1
+                        :exit-bar-idx  4
+                        :entry-px      100.0
+                        :exec-exit-px  96.0
+                        :entry-atr     2.0
+                        :r-unit        4.0
+                        :excursion     {:min-px 92.0 :max-px 103.0
+                                        :mae-bar-idx 2 :mfe-bar-idx 3
+                                        :mae-t-sec 1002 :mfe-t-sec 1003
+                                        :exit-bar-ambig? false}})
+          ;; Laws 7 & 8 across 40 generated series
+          res-l78     (check-all! "O7 Laws 7 & 8 across generated series"
+                                  40 404 #(gen-candle-series 45 %)
+                                  (fn [series]
+                                    (let [r1 (bt/run-backtest
+                                              {:strategy :sma-crossover :fast-win 3 :slow-win 7
+                                               :initial-capital 10000.0 :base-ccy :EUR
+                                               :fee-bps 5.0 :slippage-bps 2.0 :fill-timing :next-open
+                                               :risk {:atr-win 5 :eval-mode :intraday-hl
+                                                      :stop [:atr 2.0] :target [:r-mult 2.0]
+                                                      :sizing [:risk-r 0.01 {:max-notional-pct 0.50}]
+                                                      :exit {:max-hold-bars nil :eod-flat [:none]}}}
+                                              series unit-fx)]
+                                      (and (r/ok? r1)
+                                           (:ok? (bt/check-o7-laws (second r1)))))))
+          ;; Law 9: Exit-bar zero look-ahead (truncation at exit-bar-idx & Phase-1 H/L mutation)
+          res-l9      (check-all! "O7 Law 9 exit-bar zero look-ahead"
+                                  25 505 #(gen-candle-series 35 %)
+                                  (fn [series]
+                                    (let [p  {:strategy :sma-crossover :fast-win 3 :slow-win 7
+                                              :initial-capital 10000.0 :base-ccy :EUR
+                                              :fee-bps 0.0 :slippage-bps 0.0 :fill-timing :next-open
+                                              :risk {:atr-win 5 :eval-mode :intraday-hl
+                                                     :stop [:none] :target [:none]
+                                                     :sizing [:fixed-pct 1.0]
+                                                     :exit {:max-hold-bars nil :eod-flat [:none]}}}
+                                          r1 (bt/run-backtest p series unit-fx)
+                                          tr (when (r/ok? r1) (first (filter #(some? (:pnl %)) (:trades (second r1)))))]
+                                      (if-not tr
+                                        true
+                                        (let [ex-i   (long (:exit-bar-idx tr))
+                                              bars   (m/series-candles series)
+                                              trunc  (second (m/->candle-series (subvec bars 0 (inc ex-i)) {:source :trunc}))
+                                              ex-bar (nth bars ex-i)
+                                              mut-b  (second (m/->candle (assoc ex-bar
+                                                                                :h (* 3.0 (double (:h ex-bar)))
+                                                                                :l (* 0.25 (double (:l ex-bar))))))
+                                              mut-s  (second (m/->candle-series (assoc bars ex-i mut-b) {:source :mut}))
+                                              rt     (bt/run-backtest p trunc unit-fx)
+                                              rm     (bt/run-backtest p mut-s unit-fx)
+                                              tr-t   (when (r/ok? rt) (first (filter #(some? (:pnl %)) (:trades (second rt)))))
+                                              tr-m   (when (r/ok? rm) (first (filter #(some? (:pnl %)) (:trades (second rm)))))
+                                              ks     [:min-px :max-px :mae-pct :mfe-pct :mae-bar-idx :mfe-bar-idx
+                                                      :excursion-order :atr-excursion]]
+                                          (and (r/ok? rt) (r/ok? rm)
+                                               (= (select-keys tr ks) (select-keys tr-t ks))
+                                               (= (select-keys tr ks) (select-keys tr-m ks))))))))
+          ;; Law 10: Price-scale invariance (scaling all OHLC by 3.7x)
+          res-l10     (check-all! "O7 Law 10 price-scale invariance"
+                                  20 606 #(gen-candle-series 40 %)
+                                  (fn [series]
+                                    (let [k    3.7
+                                          bars (m/series-candles series)
+                                          s2   (second
+                                                (m/->candle-series
+                                                 (mapv (fn [b]
+                                                         (second (m/->candle
+                                                                  (assoc b
+                                                                         :o (* k (double (:o b)))
+                                                                         :h (* k (double (:h b)))
+                                                                         :l (* k (double (:l b)))
+                                                                         :c (* k (double (:c b)))))))
+                                                       bars)
+                                                 {:source :scaled}))
+                                          p    {:strategy :sma-crossover :fast-win 3 :slow-win 7
+                                                :initial-capital 10000.0 :base-ccy :EUR
+                                                :fee-bps 0.0 :slippage-bps 0.0 :fill-timing :next-open}
+                                          r1   (bt/run-backtest p series unit-fx)
+                                          r2   (bt/run-backtest p s2 unit-fx)]
+                                      (if (and (r/ok? r1) (r/ok? r2))
+                                        (let [c1  (vec (filter #(some? (:pnl %)) (:trades (second r1))))
+                                              c2  (vec (filter #(some? (:pnl %)) (:trades (second r2))))
+                                              er1 (second (exp/compute-e-ratio series c1 [1 3 5]))
+                                              er2 (second (exp/compute-e-ratio s2 c2 [1 3 5]))]
+                                          (and (= (count c1) (count c2))
+                                               (every? (fn [[t1 t2]]
+                                                         (let [a1 (:atr-excursion t1)
+                                                               a2 (:atr-excursion t2)]
+                                                           (and (or (and (nil? a1) (nil? a2))
+                                                                    (and (approx= (:mae-atr a1) (:mae-atr a2) 1e-6)
+                                                                         (approx= (:mfe-atr a1) (:mfe-atr a2) 1e-6)
+                                                                         (approx= (:giveback-atr a1) (:giveback-atr a2) 1e-6)))
+                                                                (or (and (nil? (:exit-eff t1)) (nil? (:exit-eff t2)))
+                                                                    (approx= (:exit-eff t1) (:exit-eff t2) 1e-6)))))
+                                                       (map vector c1 c2))
+                                               (every? (fn [[x1 x2]]
+                                                         (or (and (nil? (:e-ratio x1)) (nil? (:e-ratio x2)))
+                                                             (approx= (:e-ratio x1) (:e-ratio x2) 1e-6)))
+                                                       (map vector (:rows er1) (:rows er2)))))
+                                        false))))
+          ;; Laws 11 & 12: MAE sweep monotonicity & E-Ratio horizon monotonicity
+          res-l1112   (check-all! "O7 Laws 11 & 12 sweep & E-Ratio monotonicity"
+                                  25 707 #(gen-candle-series 50 %)
+                                  (fn [series]
+                                    (let [r1 (bt/run-backtest
+                                              {:strategy :sma-crossover :fast-win 3 :slow-win 7
+                                               :initial-capital 10000.0 :base-ccy :EUR
+                                               :fee-bps 0.0 :slippage-bps 0.0 :fill-timing :next-open}
+                                              series unit-fx)
+                                          tr (when (r/ok? r1) (:trades (second r1)))
+                                          sw (when (r/ok? r1) (exp/mae-stop-sweep tr [[:atr 0.25] [:atr 0.5] [:atr 1.0] [:atr 2.0] [:atr 3.0]]))
+                                          er (when (r/ok? r1) (exp/compute-e-ratio series tr [1 3 5 10 20]))]
+                                      (and (r/ok? r1) (r/ok? sw) (r/ok? er)
+                                           (let [rows  (:rows (second sw))
+                                                 pcts  (mapv :pct-stopped rows)
+                                                 choke (mapv :pct-winners-choked rows)]
+                                             (and (every? (fn [[a b]] (>= (+ (double a) 1e-9) (double b))) (partition 2 1 pcts))
+                                                  (every? (fn [[a b]] (>= (+ (double a) 1e-9) (double b))) (partition 2 1 choke))))
+                                           (every? (fn [path]
+                                                     (let [ks   (sort (keys path))
+                                                           mfes (mapv #(double (:mfe-atr (get path %))) ks)
+                                                           maes (mapv #(double (:mae-atr (get path %))) ks)]
+                                                       (and (every? (fn [[a b]] (<= a (+ b 1e-9))) (partition 2 1 mfes))
+                                                            (every? (fn [[a b]] (<= a (+ b 1e-9))) (partition 2 1 maes)))))
+                                                   (:per-trade-paths (second er)))))))]
+      (check! "O7 excursion-monoid satisfies identity + associativity over 100 triples" true (:ok? res-exc-mon))
+      (check! "O7 Law 7 holds symmetrically for :short trades"
+              true
+              (and (= :short (:direction short-exc))
+                   (approx= 1.5 (get-in short-exc [:atr-excursion :mae-atr]) 1e-9)
+                   (approx= 4.0 (get-in short-exc [:atr-excursion :mfe-atr]) 1e-9)
+                   (approx= 2.0 (get-in short-exc [:atr-excursion :giveback-atr]) 1e-9)
+                   (approx= 0.5 (:exit-eff short-exc) 1e-9)))
+      (check! "O7 Laws 7 & 8 hold across 40 generated series" true (:ok? res-l78))
+      (check! "O7 Law 9 exit-bar zero look-ahead holds across 25 generated series" true (:ok? res-l9))
+      (check! "O7 Law 10 price-scale invariance holds across 20 generated series" true (:ok? res-l10))
+      (check! "O7 Laws 11 & 12 sweep & E-Ratio monotonicity hold across 25 generated series" true (:ok? res-l1112)))))

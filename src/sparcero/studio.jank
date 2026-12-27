@@ -5,6 +5,7 @@
             [kit.ui-components :as ui]
             [sparcero.core.api :as api]
             [sparcero.core.backtest :as bt]
+            [sparcero.core.excursion-views :as excv]
             [sparcero.core.experiment :as exp]
             [sparcero.core.export :as export]
             [sparcero.core.ingest :as ingest]
@@ -64,11 +65,13 @@
                           ui.named_series_clear     named-series-clear!
                           ui.named_series_push      named-series-push!
                           ui.plot_named_line        plot-named-line
+                          ui.plot_named_segments    plot-named-segments
                           ui.plot_named_bars        plot-named-bars
                           ui.plot_named_scatter     plot-named-scatter
                           ui.ohlc_clear             ohlc-clear!
                           ui.ohlc_push              ohlc-push!
                           ui.plot_ohlc_candles      plot-ohlc-candles
+                          ui.plot_vline             plot-vline
                           ui.nodes_begin            nodes-begin
                           ui.nodes_end              nodes-end
                           ui.node_begin             node-begin
@@ -164,6 +167,14 @@
    :bt-lower-view         "Drawdown"
    :bt-trade-filter       "All"
    :bt-risk-err           nil
+   ;; Wave 4 (O7) Excursion & Sweep + Trade Replay controls
+   :bt-excursion-subview  "MAE Scatter"
+   :bt-mae-sweep-k        1.5
+   :bt-leak-filter        "All"
+   :bt-selected-trade-idx 0
+   :bt-replay-pad         10.0
+   :bt-replay-show-k?     true
+   :bt-verified-stop      nil
    ;; Memoized backtest cache
    :bt-cache-key     nil
    :bt-result        nil
@@ -196,6 +207,12 @@
           (>= (double (:fee-bps st)) 0.0)
           (m/finite-num? (:slippage-bps st))
           (>= (double (:slippage-bps st)) 0.0)
+          (m/finite-num? (:bt-mae-sweep-k st))
+          (<= 0.25 (double (:bt-mae-sweep-k st)) 4.0)
+          (m/finite-num? (:bt-replay-pad st))
+          (<= 0.0 (double (:bt-replay-pad st)) 40.0)
+          (integer? (:bt-selected-trade-idx st))
+          (>= (long (:bt-selected-trade-idx st)) 0)
           (or (nil? candles-data) (m/candle-series? candles-data))
           (or (nil? trades-data) (m/trade-tape? trades-data))
           (or (nil? local-cs) (m/candle-series? local-cs))
@@ -204,6 +221,8 @@
 
 (def app-state (atom initial-studio-state :validator valid-studio-state?))
 (def ablation-cache (atom {}))
+(def o7-analytics-cache (atom {}))
+(def verify-stop-cache (atom {}))
 
 (defn- selected-isin [st]
   (let [s (str/trim (or (:selected-inst st) ""))]
@@ -302,6 +321,33 @@
   [(get-in st [:bt-result :equity-curve])
    (get-in st [:bt-result :drawdown-curve])])
 
+(defn- excursion-plot-slice [st]
+  [(current-candle-series st)
+   (:bt-result st)
+   (:bt-mae-sweep-k st)
+   (:bt-verified-stop st)])
+
+(defn- replay-plot-slice [st]
+  [(current-candle-series st)
+   (:bt-result st)
+   (:bt-leak-filter st)
+   (:bt-selected-trade-idx st)
+   (:bt-replay-pad st)
+   (:bt-mae-sweep-k st)
+   (:bt-replay-show-k? st)])
+
+(defn- push-xy-series! [series-name pts]
+  (named-series-clear! series-name)
+  (doseq [[x y] pts]
+    (named-series-push! series-name (double x) (double y))))
+
+(defn- push-seg-series! [series-name seg]
+  (named-series-clear! series-name)
+  (when (and (vector? seg) (= 4 (count seg)))
+    (let [[x0 y0 x1 y1] seg]
+      (named-series-push! series-name (double x0) (double y0))
+      (named-series-push! series-name (double x1) (double y1)))))
+
 (defn- upload-chart-buffers! [st]
   (let [candles    (current-candles st)
         trades     (current-trades st)
@@ -356,6 +402,93 @@
                 (named-series-push! "bt-exit-time" t-sec eq-v)
                 nil))))))))
 
+(defn- active-stop-atr-val [st]
+  (let [stop (get-in st [:bt-result :risk :stop])]
+    (when (and (vector? stop) (contains? #{:atr :trailing-atr} (first stop)))
+      (double (second stop)))))
+
+(defn- upload-excursion-buffers! [st]
+  (let [cs     (current-candle-series st)
+        bt-res (:bt-result st)]
+    (doseq [nm ["o7-mae-win" "o7-mae-loss" "o7-mae-ambig" "o7-mae-zero"
+                "o7-mfe-win" "o7-mfe-rt" "o7-mfe-other" "o7-mfe-diag"
+                "o7-sweep-exp" "o7-sweep-stop" "o7-sweep-ver"
+                "o7-eratio-bars" "o7-eratio-base"]]
+      (named-series-clear! nm))
+    (when (and cs bt-res)
+      (let [o7       (exp/cached-o7-analytics o7-analytics-cache cs bt-res)
+            k-spec   [:atr (double (:bt-mae-sweep-k st))]
+            mae-v    (excv/mae-scatter-view (:forensic-trades o7)
+                                            (:excursion-summary bt-res)
+                                            k-spec
+                                            (active-stop-atr-val st))
+            mfe-v    (excv/mfe-giveback-view (:forensic-trades o7))
+            sw-v     (excv/mae-sweep-view (:mae-sweep o7) (:bt-verified-stop st) k-spec)
+            er-v     (excv/e-ratio-view (:e-ratio o7))
+            diag     (:capture-diagonal mfe-v)]
+        (push-xy-series! "o7-mae-win"   (:winners mae-v))
+        (push-xy-series! "o7-mae-loss"  (:losers mae-v))
+        (push-xy-series! "o7-mae-ambig" (:ambiguous mae-v))
+        (push-xy-series! "o7-mae-zero"  (:zero-line mae-v))
+        (push-xy-series! "o7-mfe-win"   (:winners mfe-v))
+        (push-xy-series! "o7-mfe-rt"    (:round-trippers mfe-v))
+        (push-xy-series! "o7-mfe-other" (:others mfe-v))
+        (push-seg-series! "o7-mfe-diag" [(:x0 diag) (:y0 diag) (:x1 diag) (:y1 diag)])
+        (push-xy-series! "o7-sweep-exp"  (:expectancy-line sw-v))
+        (push-xy-series! "o7-sweep-stop" (:pct-stopped-bars sw-v))
+        (when-let [{:keys [x y]} (:verified-point sw-v)]
+          (named-series-push! "o7-sweep-ver" (double x) (double y)))
+        (push-xy-series! "o7-eratio-bars" (:bars er-v))
+        (push-xy-series! "o7-eratio-base" (:baseline-line er-v))))))
+
+(defn- resolve-selected-replay-trade [st o7]
+  (let [flt-k (surf/label->leak-reel-key (:bt-leak-filter st))
+        reel  (excv/filter-leak-reel (:forensic-trades o7) flt-k)
+        n     (count reel)
+        idx   (if (pos? n)
+                (min (dec n) (max 0 (long (:bt-selected-trade-idx st))))
+                0)]
+    {:reel  reel
+     :count n
+     :idx   idx
+     :trade (when (pos? n) (nth reel idx))}))
+
+(defn- upload-replay-buffers! [st]
+  (let [cs     (current-candle-series st)
+        bt-res (:bt-result st)]
+    (ohlc-clear! "bt-replay")
+    (doseq [nm ["rep-entry-pt" "rep-exit-pt" "rep-mae-pt" "rep-mfe-pt"
+                "rep-seg-entry" "rep-seg-stop" "rep-seg-target"
+                "rep-seg-p90" "rep-seg-k" "rep-seg-giveback"]]
+      (named-series-clear! nm))
+    (when (and cs bt-res)
+      (let [o7            (exp/cached-o7-analytics o7-analytics-cache cs bt-res)
+            {:keys [trade]} (resolve-selected-replay-trade st o7)]
+        (when trade
+          (let [res (excv/trade-replay-view
+                     cs trade (:excursion-summary bt-res)
+                     {:pad          (long (:bt-replay-pad st))
+                      :stop-spec    [:atr (double (:bt-mae-sweep-k st))]
+                      :show-k-line? (boolean (:bt-replay-show-k? st))})]
+            (when (r/ok? res)
+              (let [{:keys [ohlc-bars markers segments]} (second res)]
+                (doseq [b ohlc-bars]
+                  (ohlc-push! "bt-replay" (:t-sec b) (:o b) (:h b) (:l b) (:c b)))
+                (when-let [{:keys [x y]} (:entry markers)]
+                  (named-series-push! "rep-entry-pt" (double x) (double y)))
+                (when-let [{:keys [x y]} (:exit markers)]
+                  (named-series-push! "rep-exit-pt" (double x) (double y)))
+                (when-let [{:keys [x y]} (:mae markers)]
+                  (named-series-push! "rep-mae-pt" (double x) (double y)))
+                (when-let [{:keys [x y]} (:mfe markers)]
+                  (named-series-push! "rep-mfe-pt" (double x) (double y)))
+                (push-seg-series! "rep-seg-entry"    (:entry segments))
+                (push-seg-series! "rep-seg-stop"     (:stop segments))
+                (push-seg-series! "rep-seg-target"   (:target segments))
+                (push-seg-series! "rep-seg-p90"      (:p90-heat-envelope segments))
+                (push-seg-series! "rep-seg-k"        (:linked-k-stop segments))
+                (push-seg-series! "rep-seg-giveback" (:giveback-zone segments))))))))))
+
 (def plot-watch-key :studio/plot-sync)
 
 (defn uninstall-plot-watch!
@@ -373,7 +506,11 @@
                (when (not= (chart-plot-slice old-st) (chart-plot-slice new-st))
                  (upload-chart-buffers! new-st))
                (when (not= (bt-plot-slice old-st) (bt-plot-slice new-st))
-                 (upload-bt-buffers! new-st)))))
+                 (upload-bt-buffers! new-st))
+               (when (not= (excursion-plot-slice old-st) (excursion-plot-slice new-st))
+                 (upload-excursion-buffers! new-st))
+               (when (not= (replay-plot-slice old-st) (replay-plot-slice new-st))
+                 (upload-replay-buffers! new-st)))))
 
 ;; ---------- Transport Dispatch ----------
 
@@ -619,9 +756,11 @@
             res    (bt/run-backtest params cs (venue/fx-rate-fn-from-index fx-idx))]
         (if (r/ok? res)
           (swap! app-state assoc
-                 :bt-cache-key key-vec
-                 :bt-result    (second res)
-                 :bt-risk-err  nil)
+                 :bt-cache-key          key-vec
+                 :bt-result             (second res)
+                 :bt-risk-err           nil
+                 :bt-verified-stop      nil
+                 :bt-selected-trade-idx 0)
           (swap! app-state assoc
                  :bt-cache-key key-vec
                  :bt-risk-err  (get-in res [1 :msg] "Invalid risk parameters")))))))
@@ -1397,33 +1536,65 @@
          vec)
     (vec trades)))
 
+(defn- studio-bt-spec [st]
+  (let [strat (keyword (:strategy st))
+        risk  (surf/studio-state->risk-map st)]
+    {:execution {:initial-capital (:initial-capital st)
+                 :base-ccy        (keyword (:base-ccy st))
+                 :fee-bps         (:fee-bps st)
+                 :slippage-bps    (:slippage-bps st)
+                 :fx-hedged?      (:fx-hedged? st)
+                 :fill-timing     (:fill-timing st)
+                 :risk            risk}
+     :strategy  (cond-> {:name   strat
+                         :params {:fast-win (long (:fast-win st))
+                                  :slow-win (long (:slow-win st))
+                                  :z-band   (:z-band st)}}
+                  (= strat :expr)
+                  (assoc :buy  [:lt :c [:mul :vwap 0.995]]
+                         :sell [:gt :c [:mul :vwap 1.005]]))}))
+
+(defn- run-verify-stop! [st]
+  (when-let [cs (current-candle-series st)]
+    (let [spec   (studio-bt-spec st)
+          fx-fn  (venue/fx-rate-fn-from-index (current-fx-index st))
+          k-spec [:atr (double (:bt-mae-sweep-k st))]
+          res    (exp/cached-verify-stop verify-stop-cache spec cs fx-fn k-spec)]
+      (if (r/ok? res)
+        (swap! app-state assoc :bt-verified-stop (second res))
+        (swap! app-state assoc :status-msg (str "Verify Stop failed: " (get-in res [1 :msg])))))))
+
 (defn- render-trade-log-view! [st bs bt-res lower-h]
   (when-let [{:keys [value]}
              (ui/render-selection! (surf/control-by-id bs :bt-trade-filter) {:width 120.0})]
     (swap! app-state assoc :bt-trade-filter value))
   (same-line)
-  (let [all-tr   (vec (or (:trades bt-res) []))
-        shown    (filter-bt-trades all-tr (:bt-trade-filter st))]
+  (let [all-tr     (vec (or (:trades bt-res) []))
+        closed-idx (let [sells (vec (filter #(some? (:pnl %)) all-tr))]
+                     (into {} (map-indexed (fn [ci tr] [(:t-sec tr) ci]) sells)))
+        shown      (filter-bt-trades all-tr (:bt-trade-filter st))]
     (text-colored 0.45 0.48 0.52
                   (str "  Showing " (count shown) " / " (count all-tr) " fills ("
                        (get-in bt-res [:kpis :trade-count]) " positions)"))
-    (when (begin-table-ex "trade-ledger" 9 (max 140.0 (- lower-h 30.0)))
+    (when (begin-table-ex "trade-ledger" 10 (max 140.0 (- lower-h 30.0)))
       (ui/table-setup-scroll-freeze! 0 1)
-      (table-setup-col "Time" 98.0)
-      (table-setup-col "Side" 44.0)
-      (table-setup-col "Reason" 96.0)
-      (table-setup-col "Qty" 68.0)
-      (table-setup-col "Fill Px" 74.0)
-      (table-setup-col "Real R" 68.0)
-      (table-setup-col "Gap R" 64.0)
-      (table-setup-col "Notl %" 62.0)
-      (table-setup-col "Realized PnL" 0.0)
+      (table-setup-col "Time" 94.0)
+      (table-setup-col "Side" 42.0)
+      (table-setup-col "Reason" 90.0)
+      (table-setup-col "Qty" 64.0)
+      (table-setup-col "Fill Px" 70.0)
+      (table-setup-col "Real R" 64.0)
+      (table-setup-col "Gap R" 60.0)
+      (table-setup-col "Notl %" 56.0)
+      (table-setup-col "Realized PnL" 86.0)
+      (table-setup-col "Replay" 0.0)
       (table-headers-row)
       (ui/with-list-clipper!
         {:count      (count shown)
-         :row-height (ui/text-line-height-with-spacing)}
+         :row-height (+ 4.0 (ui/text-line-height-with-spacing))}
         (fn [i]
-          (let [tr (nth shown i)]
+          (let [tr   (nth shown i)
+                cidx (when (some? (:pnl tr)) (get closed-idx (:t-sec tr)))]
             (table-next-row)
             (table-next-col) (text (str (long (:t-sec tr))))
             (table-next-col) (if (= :buy (:side tr))
@@ -1439,27 +1610,19 @@
                                (if (>= pnl 0.0)
                                  (text-colored 0.14 0.56 0.30 (format "{:+.2f}" (double pnl)))
                                  (text-colored 0.78 0.20 0.20 (format "{:+.2f}" (double pnl))))
+                               (text "-"))
+            (table-next-col) (if (some? cidx)
+                               (when (ui/render-action! (surf/inspect-trade-descriptor cidx) {:width 60.0})
+                                 (swap! app-state assoc
+                                        :bt-leak-filter        "All"
+                                        :bt-selected-trade-idx (long cidx)
+                                        :bt-lower-view         "Trade Replay"))
                                (text "-")))))
       (end-table))))
 
 (defn- render-stop-ablation-view! [st lower-h]
   (if-let [cs (current-candle-series st)]
-    (let [strat   (keyword (:strategy st))
-          risk    (surf/studio-state->risk-map st)
-          spec    {:execution {:initial-capital (:initial-capital st)
-                               :base-ccy        (keyword (:base-ccy st))
-                               :fee-bps         (:fee-bps st)
-                               :slippage-bps    (:slippage-bps st)
-                               :fx-hedged?      (:fx-hedged? st)
-                               :fill-timing     (:fill-timing st)
-                               :risk            risk}
-                   :strategy  (cond-> {:name   strat
-                                       :params {:fast-win (long (:fast-win st))
-                                                :slow-win (long (:slow-win st))
-                                                :z-band   (:z-band st)}}
-                                (= strat :expr)
-                                (assoc :buy  [:lt :c [:mul :vwap 0.995]]
-                                       :sell [:gt :c [:mul :vwap 1.005]]))}
+    (let [spec    (studio-bt-spec st)
           fx-fn   (venue/fx-rate-fn-from-index (current-fx-index st))
           abl-res (exp/cached-ablate-stops ablation-cache spec cs fx-fn)]
       (if (r/err? abl-res)
@@ -1489,6 +1652,170 @@
               (table-next-col) (text (format "{:.0f}%" (double (or pct-bars-underwater 0.0))))
               (table-next-col) (text (str (long (or gap-through-stops 0)))))
             (end-table)))))
+    (text "Waiting for candle series...")))
+
+(defn- fmt-opt-2f [v]
+  (if (and (some? v) (m/finite-num? v))
+    (format "{:.2f}" (double v))
+    "N/A"))
+
+(defn- render-excursion-sweep-view! [st bs bt-res lower-h]
+  (if-let [cs (current-candle-series st)]
+    (let [o7      (exp/cached-o7-analytics o7-analytics-cache cs bt-res)
+          exc-sum (:excursion-summary bt-res)
+          esv     (or (:bt-excursion-subview st) "MAE Scatter")
+          k-val   (double (:bt-mae-sweep-k st))
+          k-spec  [:atr k-val]
+          ver     (:bt-verified-stop st)
+          n-val   (long (or (:excursion-valid-n exc-sum) 0))
+          p50     (:winner-mae-p50 exc-sum)
+          p90     (:winner-mae-p90 exc-sum)
+          life-r  (:lifetime-mfe-mae-ratio exc-sum)
+          med-eff (:median-exit-eff exc-sum)
+          port-dd (double (or (get-in bt-res [:kpis :max-drawdown-pct]) 0.0))
+          plot-h  (max 130.0 (- lower-h (if ver 66.0 48.0)))]
+      (when-let [{:keys [value]}
+                 (ui/render-selection! (surf/control-by-id bs :bt-excursion-subview) {:width 125.0})]
+        (swap! app-state assoc :bt-excursion-subview value))
+      (same-line)
+      (when-let [{:keys [value]}
+                 (ui/render-bounded-numeric! (surf/control-by-id bs :bt-mae-sweep-k) {:width 75.0})]
+        (swap! app-state assoc :bt-mae-sweep-k value :bt-verified-stop nil))
+      (same-line)
+      (when (ui/render-action! (surf/control-by-id bs :bt-verify-stop) {:width 92.0})
+        (run-verify-stop! @app-state))
+      (same-line)
+      (cond
+        (:critical-n? exc-sum)
+        (badge 0.82 0.20 0.18 (str "CRIT N=" n-val " (<15)"))
+        (:low-n-warning? exc-sum)
+        (badge 0.85 0.56 0.10 (str "LOW N=" n-val " (<30)"))
+        :else
+        (badge 0.16 0.56 0.32 (str "N=" n-val " OK")))
+
+      ;; Live Heat Budget strip (Sweeney/Stridsman/Reid: Trade DD vs Portfolio DD)
+      (text-colored 0.30 0.42 0.56
+                    (str "Heat Budget: Win MAE p50=" (fmt-opt-2f p50)
+                         " p90=" (fmt-opt-2f p90) " ATR vs Port MaxDD=-" (format "{:.1f}%" port-dd)
+                         " | Lifetime MFE/MAE=" (fmt-opt-2f life-r)
+                         " | Med ExitEff=" (if med-eff (format "{:.0f}%" (* 100.0 (double med-eff))) "N/A")
+                         (when-let [pl (get-in o7 [:mae-sweep :plateau-lo])]
+                           (format " | Plateau=[{:.2f},{:.2f}]" (double pl) (double (get-in o7 [:mae-sweep :plateau-hi]))))))
+
+      (when ver
+        (text-colored 0.14 0.56 0.30
+                      (str "Verified " (pr-str (:stop-spec ver)) ": "
+                           "Proj=" (fmt-opt-2f (get-in ver [:projected :expectancy-atr])) " ATR"
+                           " vs Real=" (fmt-opt-2f (get-in ver [:verified :expectancy-atr])) " ATR"
+                           " (Delta=" (fmt-opt-2f (:delta-expectancy-atr ver))
+                           " | GapDrag=" (format "{:+.2f}R" (double (or (:gap-drag-r ver) 0.0)))
+                           " | ReEntryΔ=" (long (or (:reentry-trade-delta ver) 0)) ")")))
+
+      ;; Thin boundary translation from pure `excursion-views` buffers into ImPlot
+      (case esv
+        "MFE Giveback"
+        (when (begin-plot-axes "MFE vs. Realized Return (ATR) — y=x 100% Capture" -1.0 plot-h "MFE (ATR)" "Gross PnL (ATR)" false false)
+          (plot-named-segments "o7-mfe-diag"  "100% Capture (y=x)" 0.50 0.54 0.60 1.4)
+          (plot-named-scatter  "o7-mfe-win"   "Winners"            5.0 0.14 0.62 0.32 0.90)
+          (plot-named-scatter  "o7-mfe-other" "Losers"             4.5 0.78 0.22 0.22 0.85)
+          (plot-named-scatter  "o7-mfe-rt"    "Round-Trippers"     6.5 0.90 0.58 0.10 0.95)
+          (end-plot))
+
+        "Stop Sweep"
+        (when (begin-plot-axes "Single-Pass MAE Stop-Sweep (Expectancy ATR vs k)" -1.0 plot-h "Stop k (ATR)" "Expectancy (ATR)" false false)
+          (plot-named-line    "o7-sweep-exp" "Projected Exp (ATR)" 0.16 0.52 0.78 2.2)
+          (plot-named-scatter "o7-sweep-ver" "Verified Stateful"   7.0 0.14 0.66 0.30 1.0)
+          (plot-vline 0.50 "Slip Floor 0.5" 0.85 0.24 0.20)
+          (plot-vline k-val (format "k={:.2f}" k-val) 0.85 0.56 0.12)
+          (end-plot))
+
+        "E-Ratio"
+        (when (begin-plot-axes "Uncensored Entry E-Ratio(h) vs. 1.0 Random Baseline" -1.0 plot-h "Horizon h (bars)" "E-Ratio" false false)
+          (plot-named-bars "o7-eratio-bars" "Entry E-Ratio(h)" 0.7 0.16 0.52 0.78 0.85)
+          (plot-named-line "o7-eratio-base" "Random 1.0"       0.80 0.24 0.22 1.6)
+          (end-plot))
+
+        ;; Default: "MAE Scatter"
+        (when (begin-plot-axes "Sweeney Winner/Loser MAE Scatter (ATR)" -1.0 plot-h "MAE (ATR)" "Return (R / ATR)" false false)
+          (plot-named-line    "o7-mae-zero"  "Breakeven"  0.50 0.54 0.60 1.2)
+          (plot-named-scatter "o7-mae-win"   "Winners"    5.0 0.14 0.62 0.32 0.90)
+          (plot-named-scatter "o7-mae-loss"  "Losers"     5.0 0.78 0.22 0.22 0.90)
+          (plot-named-scatter "o7-mae-ambig" "Same-Bar"   6.0 0.88 0.56 0.10 0.95)
+          (plot-vline k-val (format "k={:.2f}" k-val) 0.85 0.56 0.12)
+          (when (and p90 (pos? (double p90)))
+            (plot-vline (double p90) "Win p90 MAE" 0.16 0.52 0.78))
+          (when-let [act-k (active-stop-atr-val st)]
+            (plot-vline act-k "Active Stop" 0.78 0.20 0.20))
+          (end-plot))))
+    (text "Waiting for candle series...")))
+
+(defn- render-trade-replay-view! [st bs bt-res lower-h]
+  (if-let [cs (current-candle-series st)]
+    (let [o7                         (exp/cached-o7-analytics o7-analytics-cache cs bt-res)
+          {:keys [count idx trade]}  (resolve-selected-replay-trade st o7)
+          k-val                      (double (:bt-mae-sweep-k st))
+          plot-h                     (max 130.0 (- lower-h 54.0))]
+      (when-let [{:keys [value]}
+                 (ui/render-selection! (surf/control-by-id bs :bt-leak-filter) {:width 125.0})]
+        (swap! app-state assoc :bt-leak-filter value :bt-selected-trade-idx 0))
+      (same-line)
+      (when (ui/render-action! (surf/control-by-id bs :bt-replay-prev) {:width 56.0})
+        (when (pos? count)
+          (swap! app-state assoc :bt-selected-trade-idx (long (max 0 (dec idx))))))
+      (same-line)
+      (when (ui/render-action! (surf/control-by-id bs :bt-replay-next) {:width 56.0})
+        (when (pos? count)
+          (swap! app-state assoc :bt-selected-trade-idx (long (min (dec count) (inc idx))))))
+      (same-line)
+      (when-let [{:keys [value]}
+                 (ui/render-bounded-numeric! (surf/control-by-id bs :bt-replay-pad) {:width 62.0})]
+        (swap! app-state assoc :bt-replay-pad value))
+      (same-line)
+      (when-let [{:keys [value]}
+                 (ui/render-toggle! (surf/control-by-id bs :bt-replay-show-k))]
+        (swap! app-state assoc :bt-replay-show-k? value))
+      (same-line)
+      (when (ui/render-action! (surf/control-by-id bs :bt-verify-stop) {:width 86.0})
+        (run-verify-stop! @app-state))
+
+      (if-not trade
+        (text-colored 0.55 0.55 0.58 (str "No trades match Leak Reel filter: " (:bt-leak-filter st)))
+        (let [atr-exc (:atr-excursion trade)
+              en-t    (double (or (:entry-t-sec trade) 0.0))
+              ex-t    (double (or (:t-sec trade) en-t))
+              mae-t   (double (or (:mae-t-sec trade) en-t))
+              mfe-t   (double (or (:mfe-t-sec trade) en-t))]
+          (text-colored 0.28 0.40 0.52
+                        (str "[" (inc idx) "/" count "] Trade #" (inc (long (or (:trade-idx trade) idx)))
+                             " | Entry " (format "{:.2f}" (double (or (:entry-px trade) (:entry-price trade) 0.0)))
+                             " -> Exit " (format "{:.2f}" (double (or (:exec-exit-px trade) (:price trade) 0.0)))
+                             " (" (name (or (:exit-reason trade) :signal)) ")"
+                             " | MAE " (fmt-opt-2f (:mae-atr atr-exc))
+                             " / MFE " (fmt-opt-2f (:mfe-atr atr-exc)) " ATR"
+                             " | Order " (name (or (:excursion-order trade) :same-bar-ambig))
+                             (when (:round-tripper? trade) " [ROUND-TRIP]")
+                             (when (:stopped-then-ran? trade) " [STOPPED->RAN]")))
+          (when (begin-plot-axes (str "Trade Replay #" (inc (long (or (:trade-idx trade) idx))) " (Auto-Fit Window)")
+                                 -1.0 plot-h "UTC Time" "Price" true false)
+            (plot-ohlc-candles "bt-replay" "OHLC" 0.35
+                               0.14 0.62 0.34 1.0
+                               0.78 0.22 0.22 1.0)
+            (plot-named-segments "rep-seg-entry"    "Entry"        0.20 0.48 0.80 1.4)
+            (plot-named-segments "rep-seg-stop"     "Stop"         0.82 0.22 0.20 1.6)
+            (plot-named-segments "rep-seg-target"   "Target"       0.14 0.64 0.30 1.6)
+            (plot-named-segments "rep-seg-p90"      "Win p90 Heat" 0.44 0.36 0.78 1.5)
+            (when (:bt-replay-show-k? st)
+              (plot-named-segments "rep-seg-k" (format "k={:.2f} ATR" k-val) 0.88 0.56 0.12 1.6))
+            (plot-named-segments "rep-seg-giveback" "Giveback"     0.90 0.45 0.12 2.0)
+            (plot-named-scatter  "rep-entry-pt"     "Entry ▲"      6.5 0.16 0.52 0.86 1.0)
+            (plot-named-scatter  "rep-exit-pt"      "Exit ▼"       6.5 0.78 0.22 0.22 1.0)
+            (plot-named-scatter  "rep-mae-pt"       "MAE ◆"        6.0 0.88 0.18 0.18 1.0)
+            (plot-named-scatter  "rep-mfe-pt"       "MFE ★"        6.5 0.90 0.66 0.08 1.0)
+            (plot-vline en-t  "Entry" 0.16 0.52 0.86)
+            (plot-vline ex-t  "Exit"  0.78 0.22 0.22)
+            (plot-vline mae-t "MAE"   0.85 0.35 0.18)
+            (plot-vline mfe-t "MFE"   0.86 0.64 0.10)
+            (end-plot)))))
     (text "Waiting for candle series...")))
 
 (defn- render-backtest-tab! [st]
@@ -1550,15 +1877,16 @@
         (when bt-res
           (let [path (str "results/studio-" (:strategy st) "-" (long (tx/now-epoch-sec)) ".edn")]
             (cache/write-edn-file! path
-                                   {:schema/version   1
-                                    :risk             (:risk bt-res)
-                                    :kpis             (:kpis bt-res)
-                                    :exit-attribution (:exit-attribution bt-res)
-                                    :risk-audit       (:risk-audit bt-res)
-                                    :trades           (:trades bt-res)
-                                    :warnings         (:warnings bt-res)
-                                    :curves           {:equity   (:equity-curve bt-res)
-                                                       :drawdown (:drawdown-curve bt-res)}})
+                                   {:schema/version    1
+                                    :risk              (:risk bt-res)
+                                    :kpis              (:kpis bt-res)
+                                    :exit-attribution  (:exit-attribution bt-res)
+                                    :excursion-summary (:excursion-summary bt-res)
+                                    :risk-audit        (:risk-audit bt-res)
+                                    :trades            (:trades bt-res)
+                                    :warnings          (:warnings bt-res)
+                                    :curves            {:equity   (:equity-curve bt-res)
+                                                        :drawdown (:drawdown-curve bt-res)}})
             (swap! app-state assoc
                    :status-msg (str "Saved " path)
                    :saved-files (cache/list-edn-files "results")))))
@@ -1592,15 +1920,17 @@
             (end-plot))
 
           (when-let [{:keys [value]}
-                     (ui/render-selection! (surf/control-by-id bs :bt-lower-view) {:width 160.0})]
+                     (ui/render-selection! (surf/control-by-id bs :bt-lower-view) {:width 175.0})]
             (swap! app-state assoc :bt-lower-view value))
 
           (let [lower-h (max 160.0 (- (content-avail-y) 8.0))
                 lv      (or (:bt-lower-view st) "Drawdown")]
             (case lv
-              "Exit Audit"    (render-exit-audit-view! bt-res lower-h)
-              "Trade Log"     (render-trade-log-view! st bs bt-res lower-h)
-              "Stop Ablation" (render-stop-ablation-view! st lower-h)
+              "Exit Audit"        (render-exit-audit-view! bt-res lower-h)
+              "Trade Log"         (render-trade-log-view! st bs bt-res lower-h)
+              "Stop Ablation"     (render-stop-ablation-view! st lower-h)
+              "Excursion & Sweep" (render-excursion-sweep-view! st bs bt-res lower-h)
+              "Trade Replay"      (render-trade-replay-view! st bs bt-res lower-h)
               ;; Default: "Drawdown"
               (when (begin-plot-axes "Drawdown (%)" -1.0 lower-h "UTC Time" "%" true false)
                 (plot-named-line "dd" "Drawdown %" 0.80 0.22 0.22 1.8)

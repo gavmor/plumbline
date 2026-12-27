@@ -201,8 +201,8 @@ def main():
     try:
         # 0. Single-sourced kit.scenarios acceptance catalog via compiled APE
         p = run_cli(["scenarios"])
-        assert p.returncode == 0 and "86/86 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios catalog (86/86 passed)")
+        assert p.returncode == 0 and "96/96 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios catalog (96/96 passed)")
 
         p = run_cli(["scenarios", "--filter", "wave1/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
@@ -216,21 +216,60 @@ def main():
         assert p.returncode == 0 and "6/6 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter wave3/ (6/6 passed)")
 
+        p = run_cli(["scenarios", "--filter", "wave4/"])
+        assert p.returncode == 0 and "10/10 passed" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --filter wave4/ (10/10 passed)")
+
         p = run_cli(["scenarios", "--filter", "pod/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter pod/ (24/24 passed)")
 
         p = run_cli(["scenarios", "--gaps"])
         assert (p.returncode == 0
-                and "Recorded capability gaps (13):" in p.stdout
+                and "Recorded capability gaps (10):" in p.stdout
                 and "Gap #1 " not in p.stdout
+                and "Gap #2 " not in p.stdout
+                and "Gap #3 " not in p.stdout
                 and "Gap #4 " not in p.stdout
                 and "Gap #5 " not in p.stdout
                 and "Gap #6 " not in p.stdout
                 and "Gap #7 " not in p.stdout
+                and "Gap #8 " not in p.stdout
                 and "Gap #9 " not in p.stdout
-                and "Gap #2 " in p.stdout), p.stdout + p.stderr
-        print("ok   compiled APE scenarios --gaps (13 remaining gaps; Gaps #1,#4,#5,#6,#7,#9 closed)")
+                and "Gap #10 " in p.stdout), p.stdout + p.stderr
+        print("ok   compiled APE scenarios --gaps (10 remaining gaps; Gaps #1-#9 closed)")
+
+        # Wave 4 (O7): CLI --mae-sweep, --verify-stop-k, --e-ratio-horizons, --fragility-audit (human + --edn + invalid guard)
+        p_o7_txt = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12",
+                            "--mae-sweep", "0.25,0.5,1,1.5,2,3",
+                            "--verify-stop-k", "1.5",
+                            "--e-ratio-horizons", "1,3,5,10",
+                            "--fragility-audit"])
+        assert (p_o7_txt.returncode == 0
+                and "Excursion Summary" in p_o7_txt.stdout
+                and "MAE Stop-Sweep" in p_o7_txt.stdout
+                and "SLIPPAGE-DISTORTED" in p_o7_txt.stdout
+                and "Shortcut-vs-Reality Diff" in p_o7_txt.stdout
+                and "Entry E-Ratio(h)" in p_o7_txt.stdout
+                and "Fragility & Forensic Audit" in p_o7_txt.stdout), p_o7_txt.stdout + p_o7_txt.stderr
+        print("ok   Wave 4 (O7) CLI human summaries (MAE sweep, Verify Stop, E-Ratio, Fragility)")
+
+        p_o7_edn = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12",
+                            "--mae-sweep", "0.5,1,1.5,2,3",
+                            "--verify-stop-k", "1.5",
+                            "--e-ratio-horizons", "1,3,5,10",
+                            "--fragility-audit", "--edn"])
+        assert (p_o7_edn.returncode == 0
+                and ":excursion-summary" in p_o7_edn.stdout
+                and ":mae-sweep" in p_o7_edn.stdout
+                and ":verified-stop" in p_o7_edn.stdout
+                and ":e-ratio" in p_o7_edn.stdout
+                and ":fragility-audit" in p_o7_edn.stdout), p_o7_edn.stdout + p_o7_edn.stderr
+        print("ok   Wave 4 (O7) CLI --edn parity (:excursion-summary :mae-sweep :verified-stop :e-ratio :fragility-audit)")
+
+        p_o7_bad = run_cli(["backtest", "--strategy", "sma", "--mae-sweep", "-1.0"])
+        assert p_o7_bad.returncode == 2 and "non-positive-atr-k" in p_o7_bad.stderr, p_o7_bad.stdout + p_o7_bad.stderr
+        print("ok   Wave 4 (O7) CLI rejects invalid --mae-sweep -1.0 with exit 2")
 
         # 1. Offline mode (no token)
         p = run_cli(["resolve", "DE0007164600"])

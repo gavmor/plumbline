@@ -18,7 +18,8 @@
             [sparcero.core.venue :as venue]
             [sparcero.core.wave1-scenarios :as wave1]
             [sparcero.core.wave2-scenarios :as wave2]
-            [sparcero.core.wave3-scenarios :as wave3]))
+            [sparcero.core.wave3-scenarios :as wave3]
+            [sparcero.core.wave4-scenarios :as wave4]))
 
 ;; ---------- Shared Environment ----------
 
@@ -928,8 +929,11 @@
 (def wave3-catalog
   (wave3/build-catalog {:experiment experiment-init}))
 
+(def wave4-catalog
+  (wave4/build-catalog {:experiment experiment-init}))
+
 (def catalog
-  (vec (concat core-catalog pod-catalog wave1-catalog wave2-catalog wave3-catalog)))
+  (vec (concat core-catalog pod-catalog wave1-catalog wave2-catalog wave3-catalog wave4-catalog)))
 
 ;; ---------- Runners ----------
 
