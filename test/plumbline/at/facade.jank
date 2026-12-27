@@ -1,0 +1,227 @@
+(ns plumbline.at.facade
+  "GOOS ApplicationForAT facade over kit.test-driver (:ui/test-driver).
+   Translates domain-level actions into minimal GUI driver primitives
+   (step!, click!, type!, visible-widgets, screenshot!) with structured
+   diagnostic failures."
+  (:include "cstdlib")
+  (:require [clojure.string :as str]
+            [kit.test-driver :as td]
+            [plumbline.core.result :as r]))
+
+(defn- getenv-str [k]
+  (let [p (cpp/std.getenv (str k))]
+    (when (not (nil? p))
+      (let [s (str p)]
+        (when-not (str/blank? s) s)))))
+
+(defn- check!
+  "Unwraps [:ok val] or throws ex-info with structured widget diagnostics."
+  [res ctx-msg]
+  (if (r/ok? res)
+    (second res)
+    (throw (ex-info (str ctx-msg ": " (pr-str (second res)))
+                    {:result res}))))
+
+(defn start-studio!
+  "Launches plumbline-studio in --test-driver mode and steps initial settle frames.
+   Options:
+     :mock?     true (default, clears SPARCERO_API_TOKEN for offline sample mode)
+     :backend   :null (default, fast renderless) | :xvfb (OpenGL + screenshots)
+     :binary    path to test-driver-enabled Studio APE (default target/plumbline-studio-td.com)
+     :env       extra env map merged into subprocess environment"
+  [{:keys [mock? backend binary env]
+    :or   {mock? true env {}}}]
+  (let [bin   (or binary
+                  (getenv-str "PLUMBLINE_STUDIO_BIN")
+                  "./target/plumbline-studio-td.com")
+        bk    (or backend
+                  (when (= "xvfb" (getenv-str "PLUMBLINE_AT_BACKEND")) :xvfb)
+                  :null)
+        env'  (cond-> (into {} env)
+                mock? (assoc "SPARCERO_API_TOKEN" ""))
+        conn  (check! (td/connect-process! {:binary bin :backend bk :env env'})
+                      "Failed to launch Studio test-driver")]
+    (check! (td/step! 3) "Failed to settle initial Studio frames")
+    {:handle (:handle conn) :backend bk :binary bin}))
+
+(defn stop-studio!
+  "Cleanly shuts down the Studio test-driver process."
+  [{:keys [handle]}]
+  (td/disconnect-process! handle))
+
+(defn step!
+  "Advances Studio by `n` frames."
+  [_ctx n]
+  (check! (td/step! n) (str "Failed stepping " n " frames")))
+
+(defn open-tab!
+  "Clicks a top-level tab by visible label and steps 2 settle frames."
+  [_ctx tab]
+  (let [label (case tab
+                :explorer "Explorer"
+                :charts   "Charts"
+                :tape     "Tape"
+                :backtest "Backtest")]
+    (check! (td/click! label) (str "Tab not found: " label))
+    (check! (td/step! 2) "Failed to settle after tab switch")))
+
+(defn click!
+  "Clicks any visible widget by exact label and returns the click metadata."
+  [_ctx label]
+  (check! (td/click! label) (str "Widget not found: " label)))
+
+(defn type!
+  "Focuses widget by exact label, types text + Enter, and settles."
+  [_ctx label text]
+  (check! (td/type! label text) (str "Input widget not found: " label)))
+
+(defn visible-widgets
+  "Returns the vector of visible {:label :kind :x :y :w :h} maps in the current frame."
+  [_ctx]
+  (check! (td/visible-widgets) "Failed to read visible widgets"))
+
+(defn visible-labels
+  "Returns the set of visible widget labels in the current frame."
+  [ctx]
+  (->> (visible-widgets ctx)
+       (map :label)
+       set))
+
+(defn visible-labels-matching
+  "Returns visible widget labels containing any case-insensitive substring."
+  [ctx needles]
+  (let [lows (mapv str/lower-case needles)]
+    (->> (visible-widgets ctx)
+         (map :label)
+         (filter (fn [lbl]
+                   (let [l (str/lower-case (str lbl))]
+                     (some #(str/includes? l %) lows))))
+         vec)))
+
+(defn- select-combo!
+  "Opens a combo_search widget by label, clicks an option, and settles."
+  [ctx combo-label option-label settle-frames]
+  (click! ctx combo-label)
+  (step! ctx 1)
+  (click! ctx option-label)
+  (step! ctx settle-frames))
+
+(defn select-preset!
+  "Selects a preset instrument from Explorer's Presets selector."
+  [ctx preset-label]
+  (select-combo! ctx "Presets" preset-label 3))
+
+(defn select-venue!
+  "Selects a trading venue MIC from the Venue selector."
+  [ctx mic]
+  (select-combo! ctx "Venue" mic 3))
+
+(defn select-segment!
+  "Selects a MiFID II segment MIC ('ALL', 'XETA', 'XEMA', ...) on the Tape tab."
+  [ctx seg]
+  (select-combo! ctx "Segment" seg 2))
+
+(defn select-currency!
+  "Selects a candle or tape currency ('Auto' or ISO code like 'EUR'/'GBP'/'USD')."
+  [ctx ccy]
+  (select-combo! ctx "Currency" ccy 3))
+
+(defn wheel!
+  "Scrolls the mouse wheel vertically by `delta-y` over the visible widget matching
+   `label` (or viewport center if nil/\"\"). Negative scrolls down; positive up."
+  [ctx label delta-y]
+  (check! (td/wheel! label delta-y) (str "Failed wheel over " (pr-str label)))
+  (step! ctx 2))
+
+(defn next-tape-block!
+  "Clicks Next Block (>= 50k) on the Transaction Tape tab to jump to the next block print."
+  [ctx]
+  (click! ctx "Next Block (>= 50k)")
+  (step! ctx 3))
+
+(defn export-tape-csv!
+  "Exports the active filtered Transaction Tape to CSV."
+  [ctx]
+  (click! ctx "Export Tape CSV")
+  (step! ctx 2))
+
+(defn select-range!
+  "Selects a MiFID II candle range preset ('1d', '5d', '30d', '90d', 'all')."
+  [ctx range-preset]
+  (select-combo! ctx "Range" range-preset 3))
+
+(defn select-fill-timing!
+  "Selects Backtest execution fill timing (:next-open or :same-close)."
+  [ctx timing-kw]
+  (let [lbl (case timing-kw
+              :next-open  "Next Open"
+              :same-close "Same Close (Legacy)")]
+    (select-combo! ctx "Fill Timing" lbl 3)))
+
+(defn lookup-instrument!
+  "Enters an arbitrary ISIN or instrument string into the persistent Instrument toolbar."
+  [ctx query]
+  (type! ctx "Instrument" query)
+  (step! ctx 3))
+
+(defn load-local-file!
+  "Enters a local CSV/JSONL path in Backtest and clicks Load CSV."
+  [ctx file-path]
+  (type! ctx "CSV / JSONL Path" file-path)
+  (step! ctx 1)
+  (click! ctx "Load CSV")
+  (step! ctx 3))
+
+(defn use-live-data!
+  "Switches Backtest back from local CSV/JSONL to live/sample venue candles."
+  [ctx]
+  (click! ctx "Use Live Data")
+  (step! ctx 3))
+
+(defn toggle-risk-core!
+  "Toggles the collapsible Risk Core (O6) drawer in Backtest."
+  [ctx]
+  (click! ctx "Risk Core")
+  (step! ctx 2))
+
+(defn select-risk-stop!
+  "Selects the active stop-loss kind ('None', 'Fixed %', 'ATR', 'Trailing ATR')."
+  [ctx stop-kind]
+  (select-combo! ctx "Stop" stop-kind 3))
+
+(defn select-risk-sizing!
+  "Selects the position sizing mode ('Fixed %', 'Risk % (1R)')."
+  [ctx sizing-kind]
+  (select-combo! ctx "Sizing" sizing-kind 3))
+
+(defn select-lower-view!
+  "Switches the Backtest lower analysis view ('Drawdown', 'Exit Audit', 'Trade Log', 'Stop Ablation', 'Excursion & Sweep', 'Trade Replay')."
+  [ctx view-label]
+  (select-combo! ctx "Lower View" view-label 3))
+
+(defn select-excursion-subview!
+  "Switches the Excursion & Sweep sub-view ('MAE Scatter', 'MFE Giveback', 'Stop Sweep', 'E-Ratio')."
+  [ctx subview-label]
+  (select-combo! ctx "Sub-View" subview-label 3))
+
+(defn verify-stop!
+  "Clicks 'Verify Stop' to run the E6 stateful Shortcut-vs-Reality Diff."
+  [ctx]
+  (click! ctx "Verify Stop")
+  (step! ctx 3))
+
+(defn select-leak-reel!
+  "Switches the Trade Replay Leak Reel filter ('All', 'Worst MAE', 'Round-Trippers', 'Stopped-Then-Ran', 'Ambiguous')."
+  [ctx filter-label]
+  (select-combo! ctx "Leak Reel" filter-label 3))
+
+(defn inspect-trade-row!
+  "Clicks the Trade Log's 1-click Inspect action for closed trade index `idx`."
+  [ctx idx]
+  (click! ctx (str "Inspect #" (inc (long idx))))
+  (step! ctx 3))
+
+(defn screenshot!
+  "Captures the current OpenGL framebuffer to PNG (or returns :err under :null backend)."
+  [_ctx path]
+  (td/screenshot! path))

@@ -20,9 +20,9 @@ jobs:
   build:
     uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@v0.4.7
     with:
-      artifact-name: sparcero-workbench-apes
+      artifact-name: plumbline-apes
       test-command: |
-        "$JANK_BIN" --module-path src:test:$KIT_DIR/src run-main sparcero.test-runner
+        "$JANK_BIN" --module-path src:test:$KIT_DIR/src run-main plumbline.test-runner
 
   smoke-linux:
     needs: build
@@ -30,29 +30,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: sparcero-workbench-apes, path: target }
+        with: { name: plumbline-apes, path: target }
       - name: Install GUI smoke deps
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq xvfb libx11-6 libxi6 libxcursor1 libgl1
       - name: Smoke test
         run: |
-          chmod +x target/sparcero-cli.com target/sparcero-studio.com
-          python3 test/e2e_mock_sparcero.py ./target/sparcero-cli.com .
+          chmod +x target/plumbline-cli.com target/plumbline-studio.com
+          python3 test/e2e_mock_plumbline.py ./target/plumbline-cli.com .
           KIT_SMOKE_COMBO=1 JANK_GUI_FRAMES=60 timeout 120 xvfb-run -a \
-            -s "-screen 0 1280x800x24" ./target/sparcero-studio.com \
+            -s "-screen 0 1280x800x24" ./target/plumbline-studio.com \
             | tee /tmp/gui.out
           grep -qE "gui: [0-9]+ frames" /tmp/gui.out
           # Fresh-dir regression: binary alone (no data/, results/, or hypotheses/)
           # must boot cleanly in offline sample mode without crashing.
           d=$(mktemp -d)
-          cp target/sparcero-studio.com "$d/"
+          cp target/plumbline-studio.com "$d/"
           (cd "$d" && KIT_SMOKE_COMBO=1 JANK_GUI_FRAMES=30 timeout 60 xvfb-run -a \
-            -s "-screen 0 1280x800x24" ./sparcero-studio.com) | tee /tmp/gui-bare.out
+            -s "-screen 0 1280x800x24" ./plumbline-studio.com) | tee /tmp/gui-bare.out
           grep -qE "gui: [0-9]+ frames" /tmp/gui-bare.out
           rm -rf "$d"
-          head -c 6 target/sparcero-cli.com | grep -q MZqFpD
-          head -c 6 target/sparcero-studio.com | grep -q MZqFpD
+          head -c 6 target/plumbline-cli.com | grep -q MZqFpD
+          head -c 6 target/plumbline-studio.com | grep -q MZqFpD
 
   studio-acceptance-linux:
     needs: build
@@ -103,22 +103,22 @@ jobs:
       - name: Cache test-driver GUI/bridge objects
         uses: actions/cache@v4
         with:
-          path: app/target/obj-sparcero-studio-td
+          path: app/target/obj-plumbline-studio-td
           key: kit-gui-td-obj-${{ steps.kit.outputs.ref }}-${{ hashFiles('kit/cpp/**', 'kit/lein-cosmo/src/leiningen/cosmo/build.clj', 'app/app.edn') }}
-      - name: Build sparcero-studio-td.com (:ui/test-driver)
+      - name: Build plumbline-studio-td.com (:ui/test-driver)
         working-directory: kit
         run: |
           mkdir -p "$GITHUB_WORKSPACE/kit/target/tmp" "$GITHUB_WORKSPACE/app/target/tmp"
-          find "$GITHUB_WORKSPACE/app/target/obj-sparcero-studio-td" -name '*.o' \
+          find "$GITHUB_WORKSPACE/app/target/obj-plumbline-studio-td" -name '*.o' \
             ! -name 'gen_*' ! -name 'gui_main_*' ! -name 'plot_bridge_*' ! -name 'kit_test_driver*' \
             -exec touch {} + 2>/dev/null || true
           cat > "$GITHUB_WORKSPACE/app/app.edn" <<EOF
-          {:app/name "sparcero-workbench-td"
+          {:app/name "plumbline-td"
            :kit/version "${{ steps.kit.outputs.version }}"
            :binaries
-           [{:name "sparcero-studio-td"
+           [{:name "plumbline-studio-td"
              :kind :gui
-             :entry sparcero.studio
+             :entry plumbline.studio
              :capabilities #{:ui/core :ui/plots :ui/nodes :ui/test-driver :net/http :data/json}}]
            :source-paths ["src"]}
           EOF
@@ -127,16 +127,16 @@ jobs:
       - name: Run Studio GOOS acceptance tests (null backend)
         working-directory: app
         env:
-          SPARCERO_STUDIO_BIN: ./target/sparcero-studio-td.com
-          SPARCERO_AT_BACKEND: null
+          PLUMBLINE_STUDIO_BIN: ./target/plumbline-studio-td.com
+          PLUMBLINE_AT_BACKEND: null
         run: |
           KIT_DIR="$(find "$HOME/.cache/cljn-cosmo/kits/${{ steps.kit.outputs.version }}" -mindepth 1 -maxdepth 1 -type d | head -1)"
           test -n "$KIT_DIR" || { echo "could not locate prebuilt kit directory" >&2; exit 1; }
           JANK_BIN="$KIT_DIR/.toolchain/host-jank/usr/local/bin/jank"
-          chmod +x target/sparcero-studio-td.com
-          "$JANK_BIN" --module-path "src:test:$KIT_DIR/src" -I "$KIT_DIR/cpp" run-main sparcero.at.walking-skeleton-test
-          "$JANK_BIN" --module-path "src:test:$KIT_DIR/src" -I "$KIT_DIR/cpp" run-main sparcero.at.studio-acceptance-test
-          "$JANK_BIN" --module-path "src:test:$KIT_DIR/src" -I "$KIT_DIR/cpp" run-main sparcero.at.wave1-probe-test
+          chmod +x target/plumbline-studio-td.com
+          "$JANK_BIN" --module-path "src:test:$KIT_DIR/src" -I "$KIT_DIR/cpp" run-main plumbline.at.walking-skeleton-test
+          "$JANK_BIN" --module-path "src:test:$KIT_DIR/src" -I "$KIT_DIR/cpp" run-main plumbline.at.studio-acceptance-test
+          "$JANK_BIN" --module-path "src:test:$KIT_DIR/src" -I "$KIT_DIR/cpp" run-main plumbline.at.wave1-probe-test
 
   smoke-macos:
     needs: build
@@ -144,20 +144,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: sparcero-workbench-apes, path: target }
+        with: { name: plumbline-apes, path: target }
       - name: macOS smoke (CLI + studio GUI)
         run: |
-          chmod +x target/sparcero-cli.com target/sparcero-studio.com
-          sh -c './target/sparcero-cli.com scenarios' | tee /tmp/sc.out
+          chmod +x target/plumbline-cli.com target/plumbline-studio.com
+          sh -c './target/plumbline-cli.com scenarios' | tee /tmp/sc.out
           grep -q "96/96 passed" /tmp/sc.out
-          sh -c './target/sparcero-cli.com resolve DE0007164600' | grep -q "SAP SE"
-          sh -c './target/sparcero-cli.com prices --base EUR' | grep -q "GBX"
-          sh -c './target/sparcero-cli.com prices --isins DE0001102580 --base EUR' | grep -q "SINT"
-          sh -c './target/sparcero-cli.com export candles --isin DE0007164600 --mic XETR --format csv' | head -n 1 | grep -q "t_sec,iso_utc,o,h,l,c,v,currency,mic"
-          sh -c './target/sparcero-cli.com export transactions --isin DE0007164600 --mic XETR --format csv' | head -n 1 | grep -q "t_sec,iso_utc_us,price,currency,raw_currency,size,notional,operating_mic,segment_mic,isin,trade_id,sid"
-          sh -c './target/sparcero-cli.com export fx-history --pair EUR/GBP --start 2025-12-24 --end 2025-12-26 --format csv' | grep -q "EUR,GBP,0.8734,2025-12-26,FED,USD"
-          sh -c './target/sparcero-cli.com backtest --strategy sma --fast 4 --slow 12' | grep -q "PASS"
-          KIT_SMOKE_COMBO=1 JANK_GUI_FRAMES=60 perl -e 'alarm 120; exec @ARGV' sh -c ./target/sparcero-studio.com | tee /tmp/gui.out
+          sh -c './target/plumbline-cli.com resolve DE0007164600' | grep -q "SAP SE"
+          sh -c './target/plumbline-cli.com prices --base EUR' | grep -q "GBX"
+          sh -c './target/plumbline-cli.com prices --isins DE0001102580 --base EUR' | grep -q "SINT"
+          sh -c './target/plumbline-cli.com export candles --isin DE0007164600 --mic XETR --format csv' | head -n 1 | grep -q "t_sec,iso_utc,o,h,l,c,v,currency,mic"
+          sh -c './target/plumbline-cli.com export transactions --isin DE0007164600 --mic XETR --format csv' | head -n 1 | grep -q "t_sec,iso_utc_us,price,currency,raw_currency,size,notional,operating_mic,segment_mic,isin,trade_id,sid"
+          sh -c './target/plumbline-cli.com export fx-history --pair EUR/GBP --start 2025-12-24 --end 2025-12-26 --format csv' | grep -q "EUR,GBP,0.8734,2025-12-26,FED,USD"
+          sh -c './target/plumbline-cli.com backtest --strategy sma --fast 4 --slow 12' | grep -q "PASS"
+          KIT_SMOKE_COMBO=1 JANK_GUI_FRAMES=60 perl -e 'alarm 120; exec @ARGV' sh -c ./target/plumbline-studio.com | tee /tmp/gui.out
           grep -qE "gui: [0-9]+ frames" /tmp/gui.out
 
   smoke-windows:
@@ -166,7 +166,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: sparcero-workbench-apes, path: target }
+        with: { name: plumbline-apes, path: target }
       - name: Mesa llvmpipe (runner GPU lacks WGL_ARB_pixel_format)
         shell: pwsh
         run: |
@@ -176,31 +176,31 @@ jobs:
       - name: Windows smoke (CLI + studio GUI)
         shell: pwsh
         run: |
-          $sc = & .\target\sparcero-cli.com scenarios
+          $sc = & .\target\plumbline-cli.com scenarios
           $sc
           if (($sc -join "`n") -notmatch "96/96 passed") { throw "scenarios failed" }
-          $res = & .\target\sparcero-cli.com resolve DE0007164600
+          $res = & .\target\plumbline-cli.com resolve DE0007164600
           $res
           if (($res -join "`n") -notmatch "SAP SE") { throw "resolve failed" }
-          $px = & .\target\sparcero-cli.com prices --base EUR
+          $px = & .\target\plumbline-cli.com prices --base EUR
           $px
           if (($px -join "`n") -notmatch "GBX") { throw "prices failed" }
-          $bund = & .\target\sparcero-cli.com prices --isins DE0001102580 --base EUR
+          $bund = & .\target\plumbline-cli.com prices --isins DE0001102580 --base EUR
           $bund
           if (($bund -join "`n") -notmatch "SINT") { throw "bund prices failed" }
-          $csv = & .\target\sparcero-cli.com export candles --isin DE0007164600 --mic XETR --format csv
+          $csv = & .\target\plumbline-cli.com export candles --isin DE0007164600 --mic XETR --format csv
           if (($csv | Select-Object -First 1) -notmatch "t_sec,iso_utc,o,h,l,c,v,currency,mic") { throw "export csv failed" }
-          $tx = & .\target\sparcero-cli.com export transactions --isin DE0007164600 --mic XETR --format csv
+          $tx = & .\target\plumbline-cli.com export transactions --isin DE0007164600 --mic XETR --format csv
           if (($tx | Select-Object -First 1) -notmatch "t_sec,iso_utc_us,price,currency,raw_currency,size,notional,operating_mic,segment_mic,isin,trade_id,sid") { throw "export transactions failed" }
-          $fxh = & .\target\sparcero-cli.com export fx-history --pair EUR/GBP --start 2025-12-24 --end 2025-12-26 --format csv
+          $fxh = & .\target\plumbline-cli.com export fx-history --pair EUR/GBP --start 2025-12-24 --end 2025-12-26 --format csv
           if (($fxh -join "`n") -notmatch "EUR,GBP,0.8734,2025-12-26,FED,USD") { throw "export fx-history failed" }
-          $bt = & .\target\sparcero-cli.com backtest --strategy sma --fast 4 --slow 12
+          $bt = & .\target\plumbline-cli.com backtest --strategy sma --fast 4 --slow 12
           $bt
           if (($bt -join "`n") -notmatch "PASS") { throw "backtest failed" }
           $env:JANK_GUI_FRAMES = "60"
           $env:KIT_SMOKE_COMBO = "1"
           $env:GALLIUM_DRIVER = "llvmpipe"
-          $p = Start-Process -FilePath .\target\sparcero-studio.com -PassThru -NoNewWindow -RedirectStandardOutput gui.out
+          $p = Start-Process -FilePath .\target\plumbline-studio.com -PassThru -NoNewWindow -RedirectStandardOutput gui.out
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "timed out" }
           Get-Content gui.out
           if ($p.ExitCode -ne 0) { throw "exit $($p.ExitCode)" }
@@ -213,7 +213,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: sparcero-workbench-apes, path: target }
+        with: { name: plumbline-apes, path: target }
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -221,17 +221,17 @@ jobs:
           tag="main-${GITHUB_SHA::7}"
           cd target
           cp ../watchlist.edn ../hypotheses/sap-vwap-reversion.edn ../hypotheses/sap-sma-sweep.edn .
-          sha256sum sparcero-cli.com sparcero-studio.com watchlist.edn sap-vwap-reversion.edn sap-sma-sweep.edn > SHA256SUMS
+          sha256sum plumbline-cli.com plumbline-studio.com watchlist.edn sap-vwap-reversion.edn sap-sma-sweep.edn > SHA256SUMS
           notes="APE binaries from ${GITHUB_SHA} (green main), built by cljn-cosmo kit from app.edn.
 
-          - \`sparcero-cli.com\`: headless CLI (scenarios, resolve, prices, sync, backtest)
-          - \`sparcero-studio.com\`: native Dear ImGui + ImPlot + imnodes workbench
+          - \`plumbline-cli.com\`: headless CLI (scenarios, resolve, prices, sync, backtest)
+          - \`plumbline-studio.com\`: native Dear ImGui + ImPlot + imnodes workbench
           - \`watchlist.edn\`, \`sap-vwap-reversion.edn\`, \`sap-sma-sweep.edn\`: starter specs
 
           Fat APEs (x86_64 + aarch64), smoke-verified on Linux, macOS, and Windows."
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" sparcero-cli.com sparcero-studio.com watchlist.edn sap-vwap-reversion.edn sap-sma-sweep.edn SHA256SUMS --clobber
+            gh release upload "$tag" plumbline-cli.com plumbline-studio.com watchlist.edn sap-vwap-reversion.edn sap-sma-sweep.edn SHA256SUMS --clobber
           else
-            gh release create "$tag" sparcero-cli.com sparcero-studio.com watchlist.edn sap-vwap-reversion.edn sap-sma-sweep.edn SHA256SUMS --title "$tag" --notes "$notes" --target "$GITHUB_SHA"
+            gh release create "$tag" plumbline-cli.com plumbline-studio.com watchlist.edn sap-vwap-reversion.edn sap-sma-sweep.edn SHA256SUMS --title "$tag" --notes "$notes" --target "$GITHUB_SHA"
           fi
           echo "released $tag" >> "$GITHUB_STEP_SUMMARY"

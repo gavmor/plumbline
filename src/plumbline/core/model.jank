@@ -1,0 +1,633 @@
+(ns plumbline.core.model
+  (:require [clojure.string :as str]
+            [kit.time :as kt]
+            [plumbline.core.result :as r]))
+
+;; Canonical EDN domain shapes + smart constructors (Anti-Corruption boundary).
+;; Every monetary value is tagged with :currency; :GBX (London pence) is
+;; normalized to :GBP (/ 100.0) strictly at ingress so cross-venue spreads
+;; and multi-currency candle grouping never suffer 100x sub-unit mismatches.
+;; Timestamps use Unix seconds (double) for ImPlotScale_Time compatibility.
+;; Calendar math & finite number parsing delegate to `kit.time` (cljn-cosmo v0.4.4).
+;; Validated collections and identifiers carry explicit tags (:plumbline/isin,
+;; :plumbline/instrument, :plumbline/candle-series) so illegal states are
+;; unrepresentable downstream.
+
+(def valid-currencies
+  #{:AED :AUD :BGN :BND :BRL :BWP :CAD :CHF :CLP :CNY :CZK :DKK :DZD :EUR :GBP
+    :HKD :HUF :IDR :ILS :INR :ISK :JPY :KRW :KWD :LKR :MUR :MXN :MYR :NOK :NZD
+    :OMR :PEN :PHP :PLN :QAR :RON :SAR :SEK :SGD :THB :TRY :TTD :TWD :USD :UYU
+    :VES :ZAR})
+
+;; Delegated to kit.time (cljn-cosmo v0.4.4)
+(def finite-num?          kt/finite-num?)
+(def parse-double-str     kt/parse-double-str)
+(def epoch-sec->iso-date  kt/epoch-sec->iso-date)
+(def epoch-sec->iso-utc   kt/epoch-sec->iso-utc)
+(def epoch-sec->iso-utc-us kt/epoch-sec->iso-utc-us)
+(def epoch-sec->hms-us    kt/epoch-sec->hms-us)
+(def iso->epoch-sec       kt/iso->epoch-sec)
+(def iso-date?            kt/iso-date?)
+
+;; ---------- Pure Zero-JVM DST-Safe Exchange Session Calendar (O6) ----------
+
+(defn utc-minute-of-day
+  "Returns UTC minute of day [0..1439] for Unix epoch seconds `t-sec`."
+  [t-sec]
+  (let [sec (long (or t-sec 0))
+        rem (mod sec 86400)]
+    (quot (if (neg? rem) (+ rem 86400) rem) 60)))
+
+(defn- iso-date-weekday
+  "Returns 0=Sun..6=Sat for \"YYYY-MM-DD\" using 1970-01-01 = Thu (4)."
+  [iso-date-str]
+  (let [z (quot (long (iso->epoch-sec iso-date-str)) 86400)
+        w (mod (+ z 4) 7)]
+    (if (neg? w) (+ w 7) w)))
+
+(defn- pad2-int [n]
+  (let [x (long n)]
+    (if (< x 10) (str "0" x) (str x))))
+
+(defn- last-sunday-epoch
+  "Returns Unix epoch sec for last Sunday of `month` (31-day month) at `utc-hour`:00Z."
+  [year month utc-hour]
+  (let [mm  (pad2-int month)
+        w   (iso-date-weekday (str year "-" mm "-31"))
+        day (- 31 w)
+        t0  (double (iso->epoch-sec (str year "-" mm "-" (pad2-int day))))]
+    (+ t0 (* 3600.0 (double utc-hour)))))
+
+(defn- nth-sunday-epoch
+  "Returns Unix epoch sec for `n`-th Sunday (1-based) of `month` at `utc-hour`:00Z."
+  [year month n utc-hour]
+  (let [mm        (pad2-int month)
+        w1        (iso-date-weekday (str year "-" mm "-01"))
+        first-sun (if (zero? w1) 1 (- 8 w1))
+        day       (+ first-sun (* 7 (dec n)))
+        t0        (double (iso->epoch-sec (str year "-" mm "-" (pad2-int day))))]
+    (+ t0 (* 3600.0 (double utc-hour)))))
+
+(defn eu-uk-dst?
+  "True when `t-sec` falls in EU/UK Summer Time (last Sun Mar 01:00Z .. last Sun Oct 01:00Z)."
+  [t-sec]
+  (let [t    (double t-sec)
+        year (subs (epoch-sec->iso-date t) 0 4)
+        s0   (last-sunday-epoch year 3 1)
+        s1   (last-sunday-epoch year 10 1)]
+    (and (>= t s0) (< t s1))))
+
+(defn us-dst?
+  "True when `t-sec` falls in US Eastern DST (2nd Sun Mar 07:00Z .. 1st Sun Nov 06:00Z)."
+  [t-sec]
+  (let [t    (double t-sec)
+        year (subs (epoch-sec->iso-date t) 0 4)
+        s0   (nth-sunday-epoch year 3 2 7)
+        s1   (nth-sunday-epoch year 11 1 6)]
+    (and (>= t s0) (< t s1))))
+
+(def exchange-close-schedules
+  "Data-directed table of supported exchange regular close times in UTC minutes."
+  {:XLON {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XETR {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XPAR {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XAMS {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XMIL {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XMAD {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :XSWX {:dst-fn eu-uk-dst? :summer 930  :winter 990}
+   :IEX  {:dst-fn us-dst?    :summer 1200 :winter 1260}
+   :IEXG {:dst-fn us-dst?    :summer 1200 :winter 1260}
+   :XNAS {:dst-fn us-dst?    :summer 1200 :winter 1260}
+   :XNYS {:dst-fn us-dst?    :summer 1200 :winter 1260}})
+
+(defn exchange-close-utc-min
+  "Returns DST-adjusted regular close time in UTC minutes for `mic` on `t-sec`, or nil if unknown."
+  [mic t-sec]
+  (let [m-kw (if (keyword? mic)
+               (keyword (str/upper-case (name mic)))
+               (when (string? mic) (keyword (str/upper-case (str/trim mic)))))]
+    (when-let [{:keys [dst-fn summer winter]} (get exchange-close-schedules m-kw)]
+      (if (dst-fn t-sec) summer winter))))
+
+(defn- digit-char? [ch]
+  (let [c (int ch)]
+    (<= 48 c 57)))
+
+(defn- upper-alpha-char? [ch]
+  (let [c (int ch)]
+    (<= 65 c 90)))
+
+(defn- upper-alnum-char? [ch]
+  (or (upper-alpha-char? ch) (digit-char? ch)))
+
+(defn norm-ccy-kw [c]
+  (cond
+    (keyword? c) (keyword (str/upper-case (name c)))
+    (string? c)  (let [s (str/trim c)]
+                   (when (seq s) (keyword (str/upper-case s))))
+    :else        nil))
+
+(defn ->money
+  "Validates a monetary amount and normalizes sub-unit quotes (:GBX -> :GBP)."
+  [amount currency]
+  (let [ccy (norm-ccy-kw currency)]
+    (cond
+      (not (finite-num? amount))
+      (r/err :invalid-number :amount "Amount must be a finite number")
+
+      (= ccy :GBX)
+      (r/ok {:amount (/ (double amount) 100.0)
+             :currency :GBP
+             :raw-currency :GBX})
+
+      (contains? valid-currencies ccy)
+      (r/ok {:amount (double amount)
+             :currency ccy})
+
+      :else
+      (r/err :unknown-currency :currency (str "Unsupported currency: " currency)))))
+
+(defn ->candle
+  "Enforces finite OHLCV, v >= 0, l <= min(o,c) <= max(o,c) <= h, and Unix seconds.
+   Normalizes :GBX -> :GBP (/ 100.0) strictly at ingress, preserving :raw-currency :GBX."
+  [{:keys [t-sec o h l c v currency mic n]}]
+  (let [ccy (norm-ccy-kw currency)]
+    (cond
+      (not (every? finite-num? [t-sec o h l c v]))
+      (r/err :invalid-number :candle "Non-finite OHLCV or timestamp")
+
+      (not (or (= ccy :GBX) (contains? valid-currencies ccy)))
+      (r/err :unknown-currency :currency (str "Unsupported candle currency: " currency))
+
+      :else
+      (let [gbx?     (= ccy :GBX)
+            scale    (if gbx? 0.01 1.0)
+            norm-ccy (if gbx? :GBP ccy)
+            o' (* (double o) scale)
+            h' (* (double h) scale)
+            l' (* (double l) scale)
+            c' (* (double c) scale)
+            v' (double v)]
+        (if (or (< v' 0.0)
+                (> l' (+ (min o' c') 1e-9))
+                (< h' (- (max o' c') 1e-9)))
+          (r/err :ohlc-invariant :candle
+                 "Violates l <= min(o,c) <= max(o,c) <= h or v >= 0")
+          (r/ok (cond-> {:t-sec    (double t-sec)
+                         :o        o'
+                         :h        h'
+                         :l        l'
+                         :c        c'
+                         :v        v'
+                         :currency norm-ccy
+                         :mic      (if (keyword? mic) mic (keyword (str mic)))}
+                  gbx?      (assoc :raw-currency :GBX)
+                  (some? n) (assoc :n (long n)))))))))
+
+;; ---------- Tagged Validated Candle Series (:plumbline/candle-series) ----------
+
+(defn candle-series?
+  "Predicate for a validated, non-empty, sorted :plumbline/candle-series."
+  [x]
+  (and (vector? x)
+       (= 2 (count x))
+       (= :plumbline/candle-series (first x))
+       (map? (second x))
+       (vector? (:candles (second x)))
+       (pos? (count (:candles (second x))))))
+
+(defn ->candle-series
+  "Smart constructor: guarantees non-empty, ascending-sorted validated candles
+   wrapped in [:plumbline/candle-series {:candles [...] :meta {...}}]."
+  ([candles] (->candle-series candles {}))
+  ([candles meta-map]
+   (if (empty? candles)
+     (r/err :empty-series :candles "Candle series must contain at least one valid bar")
+     (let [sorted   (vec (sort-by :t-sec candles))
+           warnings (vec (or (:warnings meta-map) []))]
+       (r/ok [:plumbline/candle-series
+              {:candles sorted
+               :meta    (assoc (or meta-map {}) :warnings warnings)}])))))
+
+(defn series-candles
+  "Extracts the validated candle vector from a :plumbline/candle-series."
+  [cs]
+  (when-not (candle-series? cs)
+    (throw "Expected validated :plumbline/candle-series"))
+  (:candles (second cs)))
+
+(defn series-meta
+  "Extracts the metadata map from a :plumbline/candle-series."
+  [cs]
+  (when-not (candle-series? cs)
+    (throw "Expected validated :plumbline/candle-series"))
+  (:meta (second cs)))
+
+(defn series-warnings
+  "Extracts the monoidal :warnings vector from a :plumbline/candle-series."
+  [cs]
+  (vec (or (:warnings (series-meta cs)) [])))
+
+;; ---------- Trades, Quotes, FX ----------
+
+(defn ->trade
+  "Constructs a canonical microsecond-timestamped MiFID II trade print.
+   Coerces string-encoded numbers (e.g. XLON wire format) at the trust boundary
+   and preserves both operating MIC (:operating-mic / :mic) and segment MIC
+   (:segment-mic, e.g. XETA vs XEMA) plus feed source ID (:sid)."
+  [{:keys [t-sec price-amt currency size mic operating-mic segment-mic isin trade-id sid]}]
+  (let [t-val  (parse-double-str t-sec)
+        p-val  (parse-double-str price-amt)
+        sz-val (parse-double-str size)
+        op-raw (or operating-mic mic)
+        sg-raw (or segment-mic mic operating-mic)
+        kw-mic (fn [v]
+                 (cond
+                   (keyword? v) (keyword (str/upper-case (name v)))
+                   (and (string? v) (not (str/blank? v))) (keyword (str/upper-case (str/trim v)))
+                   :else :UNKNOWN))]
+    (cond
+      (not (and (finite-num? t-val) (finite-num? sz-val) (>= (double sz-val) 0.0)))
+      (r/err :invalid-trade :trade "Non-finite timestamp or negative size")
+
+      :else
+      (r/rmap (->money p-val currency)
+              (fn [p]
+                (let [op-kw (kw-mic op-raw)
+                      sg-kw (kw-mic sg-raw)]
+                  {:t-sec         (double t-val)
+                   :price         p
+                   :size          (double sz-val)
+                   :mic           op-kw
+                   :operating-mic op-kw
+                   :segment-mic   sg-kw
+                   :isin          isin
+                   :trade-id      (str trade-id)
+                   :sid           (when (some? sid) (str sid))}))))))
+
+(defn trade-tape?
+  "True when `x` is a validated tagged [:plumbline/trade-tape {:trades [...] :meta {...}}]."
+  [x]
+  (and (vector? x)
+       (= 2 (count x))
+       (= :plumbline/trade-tape (first x))
+       (map? (second x))
+       (vector? (:trades (second x)))))
+
+(defn ->trade-tape
+  "Smart constructor: guarantees ascending-sorted (:t-sec) validated trade prints
+   wrapped in [:plumbline/trade-tape {:trades [...] :meta {...}}]. Empty tapes are
+   valid (e.g. quiet bond days with zero prints)."
+  ([trades] (->trade-tape trades {}))
+  ([trades meta-map]
+   (let [v        (if (vector? trades) trades (vec trades))
+         sorted   (vec (sort-by :t-sec v))
+         warnings (vec (or (:warnings meta-map) []))]
+     (r/ok [:plumbline/trade-tape
+            {:trades sorted
+             :meta   (assoc (or meta-map {}) :warnings warnings)}]))))
+
+(defn tape-trades
+  "Extracts the chronologically sorted trade vector from a :plumbline/trade-tape."
+  [tape]
+  (when-not (trade-tape? tape)
+    (throw "Expected validated :plumbline/trade-tape"))
+  (:trades (second tape)))
+
+(defn tape-meta
+  "Extracts the metadata map from a :plumbline/trade-tape."
+  [tape]
+  (when-not (trade-tape? tape)
+    (throw "Expected validated :plumbline/trade-tape"))
+  (:meta (second tape)))
+
+(defn tape-warnings
+  "Extracts the monoidal :warnings vector from a :plumbline/trade-tape."
+  [tape]
+  (vec (or (:warnings (tape-meta tape)) [])))
+
+(defn ->quote
+  "Constructs a canonical Quote. Leaves :daily-pct nil whenever :pcp is absent
+   or <= 0 so UI/CLI projections render '—' instead of 0.0% or Inf."
+  [{:keys [symbol isin mic price-amt currency bid-amt ask-amt pcp-amt session t-sec provenance]}]
+  (if-not (finite-num? t-sec)
+    (r/err :invalid-timestamp :t-sec "Quote timestamp must be finite")
+    (r/rmap (->money price-amt currency)
+            (fn [price-val]
+              (let [opt-money (fn [amt]
+                                (when (some? amt)
+                                  (r/reither (constantly nil) identity (->money amt currency))))
+                    pcp       (opt-money pcp-amt)
+                    daily-pct (when (and pcp (pos? (:amount pcp)))
+                                (* 100.0 (/ (- (:amount price-val) (:amount pcp))
+                                            (:amount pcp))))]
+                {:symbol     symbol
+                 :isin       isin
+                 :mic        (if (keyword? mic) mic (keyword (str mic)))
+                 :price      price-val
+                 :bid        (opt-money bid-amt)
+                 :ask        (opt-money ask-amt)
+                 :pcp        pcp
+                 :daily-pct  daily-pct
+                 :session    (or session :regular)
+                 :t-sec      (double t-sec)
+                 :provenance provenance})))))
+
+(defn ->fx-rate
+  [{:keys [base quote rate as-of-date source via compact?]}]
+  (let [b    (norm-ccy-kw base)
+        q    (norm-ccy-kw quote)
+        rval (parse-double-str rate)
+        dstr (when (some? as-of-date) (str/trim (str as-of-date)))]
+    (cond
+      (not (and (contains? valid-currencies b)
+                (contains? valid-currencies q)))
+      (r/err :unknown-currency :fx (str "Unsupported FX pair " base "->" quote))
+
+      (not (and (finite-num? rval) (pos? (double rval))))
+      (r/err :invalid-rate :rate "FX rate must be finite and > 0")
+
+      (and (some? dstr)
+           (not (str/blank? dstr))
+           (not= dstr "identity")
+           (not (iso-date? dstr)))
+      (r/err :invalid-date :as-of-date (str "Invalid ISO date: " dstr))
+
+      :else
+      (r/ok {:base       b
+             :quote      q
+             :rate       (double rval)
+             :as-of-date (or dstr "")
+             :source     (if compact?
+                           (when source (str source))
+                           (str (or source "unknown")))
+             :via        (when via (norm-ccy-kw via))}))))
+
+(defn fx-series?
+  "True when `x` is a validated tagged [:plumbline/fx-series {:rates [...] :meta {...}}]."
+  [x]
+  (and (vector? x)
+       (= 2 (count x))
+       (= :plumbline/fx-series (first x))
+       (map? (second x))
+       (vector? (:rates (second x)))))
+
+(defn check-fx-series
+  "Non-throwing post-coercion canonical validator for a :plumbline/fx-series.
+   Returns nil when valid, or a structured error map on invariant violation."
+  [series]
+  (cond
+    (not (fx-series? series))
+    {:code :invalid-fx-series :msg "Expected tagged :plumbline/fx-series"}
+
+    :else
+    (let [rates (:rates (second series))
+          bad   (first
+                 (keep-indexed
+                  (fn [idx row]
+                    (cond
+                      (not (and (contains? valid-currencies (:base row))
+                                (contains? valid-currencies (:quote row))))
+                      {:idx idx :code :unknown-currency :row row}
+
+                      (not (and (finite-num? (:rate row)) (pos? (double (:rate row)))))
+                      {:idx idx :code :invalid-rate :row row}
+
+                      (not (iso-date? (:as-of-date row)))
+                      {:idx idx :code :invalid-date :row row}
+
+                      :else nil))
+                  rates))]
+      (when bad
+        {:code :invalid-fx-series :msg "Malformed FX observation in series" :detail bad}))))
+
+(defn ->fx-series
+  "Smart constructor: guarantees ascending sort by [:as-of-date :quote] and
+   runs post-coercion canonical validation via check-fx-series."
+  ([rates] (->fx-series rates {}))
+  ([rates meta-map]
+   (let [v        (if (vector? rates) rates (vec rates))
+         sorted   (vec (sort-by (fn [r] [(:as-of-date r) (name (:quote r))]) v))
+         warnings (vec (or (:warnings meta-map) []))
+         candidate [:plumbline/fx-series
+                    {:rates sorted
+                     :meta  (assoc (or meta-map {}) :warnings warnings)}]]
+     (if-let [err (check-fx-series candidate)]
+       (r/err (:code err) :fx-series (:msg err))
+       (r/ok candidate)))))
+
+(defn fx-series-rates
+  "Extracts the sorted vector of FX observations from a :plumbline/fx-series."
+  [s]
+  (when-not (fx-series? s)
+    (throw "Expected validated :plumbline/fx-series"))
+  (:rates (second s)))
+
+(defn fx-series-meta
+  "Extracts the metadata map from a :plumbline/fx-series."
+  [s]
+  (when-not (fx-series? s)
+    (throw "Expected validated :plumbline/fx-series"))
+  (:meta (second s)))
+
+(defn fx-series-warnings
+  "Extracts the monoidal :warnings vector from a :plumbline/fx-series."
+  [s]
+  (vec (or (:warnings (fx-series-meta s)) [])))
+
+;; ---------- ISO-6166 ISIN Smart Constructor (:plumbline/isin) ----------
+
+(defn- char->iso6166-digits
+  "Expands '0'-'9' -> [d] and 'A'-'Z' (10..35) -> [tens ones]."
+  [ch]
+  (let [code (int ch)]
+    (cond
+      (<= 48 code 57) [(- code 48)]
+      (<= 65 code 90) (let [v (+ 10 (- code 65))]
+                        [(quot v 10) (rem v 10)])
+      :else nil)))
+
+(defn- valid-isin-shape?
+  "Checks exact 12-char ISO-6166 shape: 2 letters + 9 alnum + 1 digit."
+  [s]
+  (and (string? s)
+       (= 12 (count s))
+       (upper-alpha-char? (nth s 0))
+       (upper-alpha-char? (nth s 1))
+       (every? upper-alnum-char? (subs s 2 11))
+       (digit-char? (nth s 11))))
+
+(defn- valid-iso6166-luhn? [isin-str]
+  (when-let [digits (seq (mapcat char->iso6166-digits isin-str))]
+    (let [sum (->> (reverse digits)
+                   (map-indexed (fn [idx d]
+                                  (if (odd? idx)
+                                    (let [x (* 2 d)] (+ (quot x 10) (rem x 10)))
+                                    d)))
+                   (reduce + 0))]
+      (zero? (rem sum 10)))))
+
+(defn isin? [x]
+  (and (vector? x) (= 2 (count x)) (= :plumbline/isin (first x)) (string? (second x))))
+
+(defn ->isin
+  "Smart constructor: normalizes and validates 12-char ISO-6166 shape + Luhn check digit.
+   Accepts raw strings or already-validated [:plumbline/isin s] values."
+  [raw]
+  (if (isin? raw)
+    (r/ok raw)
+    (let [s (when (string? raw) (str/upper-case (str/trim raw)))]
+      (cond
+        (not (valid-isin-shape? s))
+        (r/err :invalid-isin :isin
+               (str "Malformed ISIN (expected 2 letters + 9 alnum + 1 digit): " raw))
+
+        (not (valid-iso6166-luhn? s))
+        (r/err :invalid-isin :isin
+               (str "Invalid ISO-6166 check digit for ISIN: " s))
+
+        :else
+        (r/ok [:plumbline/isin s])))))
+
+(defn isin-str
+  "Extracts canonical 12-character ISIN string from a validated :plumbline/isin."
+  [x]
+  (when-not (isin? x)
+    (throw "Expected validated :plumbline/isin"))
+  (second x))
+
+;; ---------- Tagged-Union Instrument (:plumbline/instrument) ----------
+
+(defn- non-empty-str? [v]
+  (and (string? v) (not (str/blank? v))))
+
+(defn- normalize-venues [venues listings]
+  (let [from-v (keep (fn [m] (when m (if (keyword? m) m (keyword (str/upper-case (str m))))))
+                     (or venues []))
+        from-l (keep :mic (or listings []))]
+    (vec (distinct (concat from-v from-l)))))
+
+(defn instrument? [x]
+  (and (vector? x)
+       (= 2 (count x))
+       (= :plumbline/instrument (first x))
+       (map? (second x))
+       (contains? #{:equity :fixed-income :venue-derived} (:asset-class (second x)))))
+
+(defn ->equity
+  "Smart constructor for equity instruments requiring a non-empty :ticker."
+  [{:keys [isin ticker figi composite-figi share-class-figi name venues listings]}]
+  (r/rbind (->isin isin)
+           (fn [valid-isin]
+             (if-not (non-empty-str? ticker)
+               (r/err :invalid-instrument :ticker "Equity instrument requires a non-empty :ticker")
+               (let [t-clean (str/trim ticker)]
+                 (r/ok [:plumbline/instrument
+                        {:asset-class      :equity
+                         :isin             valid-isin
+                         :ticker           t-clean
+                         :figi             (when (non-empty-str? figi) (str/trim figi))
+                         :composite-figi   (when (non-empty-str? composite-figi) (str/trim composite-figi))
+                         :share-class-figi (when (non-empty-str? share-class-figi) (str/trim share-class-figi))
+                         :name             (if (non-empty-str? name) (str/trim name) t-clean)
+                         :venues           (normalize-venues venues listings)
+                         :listings         (vec (or listings []))}]))))))
+
+(defn ->fixed-income
+  "Smart constructor for EU bonds, derivatives & structured products without equity tickers."
+  [{:keys [isin name figi composite-figi share-class-figi currency maturity venues listings]}]
+  (r/rbind (->isin isin)
+           (fn [valid-isin]
+             (r/ok [:plumbline/instrument
+                    {:asset-class      :fixed-income
+                     :isin             valid-isin
+                     :name             (if (non-empty-str? name) (str/trim name) (isin-str valid-isin))
+                     :figi             (when (non-empty-str? figi) (str/trim figi))
+                     :composite-figi   (when (non-empty-str? composite-figi) (str/trim composite-figi))
+                     :share-class-figi (when (non-empty-str? share-class-figi) (str/trim share-class-figi))
+                     :currency         (when currency (norm-ccy-kw currency))
+                     :maturity         maturity
+                     :venues           (normalize-venues venues listings)
+                     :listings         (vec (or listings []))}]))))
+
+(defn ->venue-derived
+  "Fallback constructor when ISIN Mapper returns 404 but MiFID II returns live venue quotes."
+  [{:keys [isin venues listings]}]
+  (r/rbind (->isin isin)
+           (fn [valid-isin]
+             (let [vs (normalize-venues venues listings)]
+               (if (empty? vs)
+                 (r/err :no-venues :venues "Cannot derive instrument with zero MiFID venues")
+                 (r/ok [:plumbline/instrument
+                        {:asset-class :venue-derived
+                         :isin        valid-isin
+                         :name        (isin-str valid-isin)
+                         :venues      vs
+                         :listings    (vec (or listings []))}]))))))
+
+(defn ->instrument
+  "Dispatches to ->equity or ->fixed-income based on presence of a non-empty :ticker."
+  [{:keys [ticker] :as m}]
+  (if (non-empty-str? ticker)
+    (->equity m)
+    (->fixed-income m)))
+
+(defn instrument-data [inst]
+  (when-not (instrument? inst)
+    (throw "Expected validated :plumbline/instrument"))
+  (second inst))
+
+(defn instrument-isin [inst]
+  (isin-str (:isin (instrument-data inst))))
+
+(defn instrument-asset-class [inst]
+  (:asset-class (instrument-data inst)))
+
+(defn instrument-label [inst]
+  (let [{:keys [asset-class isin ticker name]} (instrument-data inst)
+        code (isin-str isin)]
+    (case asset-class
+      :equity        (str ticker " (" code ")")
+      :fixed-income  (str name " [" code "]")
+      :venue-derived (str code " (MiFID)"))))
+
+(defn default-venue-mic
+  "Auto-selects the first available venue MIC on an instrument (never assumes :XETR)."
+  [inst]
+  (first (:venues (instrument-data inst))))
+
+;; ---------- Currency-Safe Arithmetic ----------
+
+(defn add-money [m1 m2]
+  (if (= (:currency m1) (:currency m2))
+    (r/ok {:amount (+ (:amount m1) (:amount m2))
+           :currency (:currency m1)})
+    (r/err :currency-mismatch :currency
+           (str "Cannot add " (:currency m1) " and " (:currency m2)))))
+
+(defn sub-money [m1 m2]
+  (if (= (:currency m1) (:currency m2))
+    (r/ok {:amount (- (:amount m1) (:amount m2))
+           :currency (:currency m1)})
+    (r/err :currency-mismatch :currency
+           (str "Cannot subtract " (:currency m1) " and " (:currency m2)))))
+
+(defn convert-money
+  "Converts money `m` using an explicit validated FXRate (supports identity,
+   direct base->quote, or inverse quote->base)."
+  [m fx]
+  (let [{:keys [base quote rate]} fx
+        ccy (:currency m)]
+    (cond
+      (and (= ccy quote) (= base quote))
+      (r/ok m)
+
+      (= ccy base)
+      (r/ok {:amount (* (:amount m) rate) :currency quote})
+
+      (and (= ccy quote) (pos? rate))
+      (r/ok {:amount (/ (:amount m) rate) :currency base})
+
+      :else
+      (r/err :fx-pair-mismatch :fx
+             (str "FX " base "->" quote " cannot convert " ccy)))))

@@ -1,0 +1,893 @@
+(ns plumbline.core.experiment
+  (:include "cmath")
+  (:require [clojure.string :as str]
+            [plumbline.core.backtest :as bt]
+            [plumbline.core.model :as m]
+            [plumbline.core.result :as r]))
+
+;; Pure declarative hypothesis runner: Cartesian parameter grid expansion,
+;; falsification acceptance verdicts, monoidal :warnings propagation,
+;; and CLI flag -> hypothesis desugaring.
+
+(defn expand-param-grid
+  "Expands any vector-valued entry in `params-map` into a sequence of
+   single-value parameter maps (Cartesian product)."
+  [params-map]
+  (if (empty? params-map)
+    [{}]
+    (reduce (fn [acc [k v]]
+              (let [vals (if (and (vector? v) (not (contains? #{:buy :sell} k))) v [v])]
+                (vec (for [m acc, x vals]
+                       (assoc m k x)))))
+            [{}]
+            params-map)))
+
+(defn evaluate-acceptance
+  "Checks `kpis` (and optional `benchmark-kpis`) against `:acceptance` rules."
+  [{:keys [min-trades min-sharpe max-drawdown-pct beat-benchmark]}
+   kpis
+   benchmark-kpis]
+  (let [failed (cond-> []
+                 (and (some? min-trades) (< (:trade-count kpis) min-trades))
+                 (conj :min-trades)
+
+                 (and (some? min-sharpe)
+                      (or (nil? (:sharpe kpis))
+                          (< (:sharpe kpis) min-sharpe)))
+                 (conj :min-sharpe)
+
+                 (and (some? max-drawdown-pct)
+                      (> (:max-drawdown-pct kpis) max-drawdown-pct))
+                 (conj :max-drawdown-pct)
+
+                 (and beat-benchmark benchmark-kpis
+                      (<= (:total-return-pct kpis)
+                          (:total-return-pct benchmark-kpis)))
+                 (conj :beat-benchmark))]
+    (cond-> {:passed?       (empty? failed)
+             :failed-checks failed}
+      benchmark-kpis
+      (assoc :vs-benchmark {:strategy-ret-pct  (:total-return-pct kpis)
+                            :benchmark-ret-pct (:total-return-pct benchmark-kpis)}))))
+
+(defn cli-flags->hypothesis
+  "Desugars quick CLI flags (including Wave 3 O6 risk flags) into the exact same
+   canonical hypothesis map used by `--spec <file.edn>`."
+  [{:keys [strategy isin mic ticker interval range currency capital base-ccy
+           fee-bps slippage-bps fast slow z-band fx-hedged? fill-timing
+           stop-pct stop-atr trailing-atr stop-eval target-r risk-pct
+           phantom-atr max-notional-pct max-hold-bars eod-flat atr-win]}]
+  (let [strat-kw (case (str strategy)
+                   "sma"            :sma-crossover
+                   "sma-crossover"  :sma-crossover
+                   "ema"            :ema-crossover
+                   "ema-crossover"  :ema-crossover
+                   "vwap"           :vwap-reversion
+                   "vwap-reversion" :vwap-reversion
+                   "buy-and-hold"   :buy-and-hold
+                   (keyword (or strategy "sma-crossover")))
+        ft-kw    (cond
+                   (keyword? fill-timing) fill-timing
+                   (= "same-close" fill-timing) :same-close
+                   (= "next-open" fill-timing) :next-open
+                   :else :next-open)
+        stop-spec (cond
+                    (some? trailing-atr) [:trailing-atr (double trailing-atr)]
+                    (some? stop-atr)     [:atr (double stop-atr)]
+                    (some? stop-pct)     [:pct (/ (double stop-pct) 100.0)]
+                    :else                [:none])
+        eval-kw  (case (if (keyword? stop-eval) (name stop-eval) (str stop-eval))
+                   ("eod" "eod-close")          :eod-close
+                   ("intraday" "intraday-hl")   :intraday-hl
+                   :intraday-hl)
+        tgt-spec (if (some? target-r) [:r-mult (double target-r)] [:none])
+        sz-spec  (if (some? risk-pct)
+                   [:risk-r (/ (double risk-pct) 100.0)
+                    (cond-> {:max-notional-pct (if (some? max-notional-pct)
+                                                 (/ (double max-notional-pct) 100.0)
+                                                 1.0)}
+                      (some? phantom-atr) (assoc :phantom [:atr (double phantom-atr)]))]
+                   [:fixed-pct 1.0])
+        eod-spec (cond
+                   (nil? eod-flat) [:none]
+                   (vector? eod-flat) eod-flat
+                   (keyword? eod-flat) [:exchange-close eod-flat]
+                   (number? eod-flat) [:utc-min (long eod-flat)]
+                   (string? eod-flat)
+                   (if-let [m-num (m/parse-double-str eod-flat)]
+                     [:utc-min (long m-num)]
+                     (let [u (str/upper-case (str/trim eod-flat))]
+                       (if (or (= "" u) (= "NONE" u))
+                         [:none]
+                         [:exchange-close (keyword u)])))
+                   :else [:none])
+        risk-map {:atr-win   (long (or atr-win 14))
+                  :eval-mode eval-kw
+                  :stop      stop-spec
+                  :target    tgt-spec
+                  :sizing    sz-spec
+                  :exit      {:max-hold-bars (when (some? max-hold-bars) (long max-hold-bars))
+                              :eod-flat      eod-spec}}]
+    {:schema/version  1
+     :hypothesis/id   (str (or ticker isin "sap") "-" (name strat-kw))
+     :hypothesis/note "Constructed from CLI flags"
+     :universe        (cond-> {:instrument {:isin   (or isin "DE0007164600")
+                                            :mic    (if (keyword? mic) mic (keyword (or mic "XETR")))
+                                            :ticker (or ticker "SAP")}
+                               :interval   (or interval "5m")
+                               :data-mode  :auto}
+                        range    (assoc :range range)
+                        currency (assoc :currency currency))
+     :execution       {:initial-capital (double (or capital 10000.0))
+                       :base-ccy        (if (keyword? base-ccy) base-ccy (keyword (or base-ccy "EUR")))
+                       :fee-bps         (double (or fee-bps 5.0))
+                       :slippage-bps    (double (or slippage-bps 2.0))
+                       :position-pct    1.0
+                       :fill-timing     ft-kw
+                       :fx-hedged?      (boolean fx-hedged?)
+                       :risk            risk-map}
+     :strategy        {:name   strat-kw
+                       :params (cond-> {}
+                                 fast   (assoc :fast-win (long fast))
+                                 slow   (assoc :slow-win (long slow))
+                                 z-band (assoc :z-band (double z-band)))}
+     :acceptance      {}}))
+
+(defn run-hypothesis
+  "Purely executes a single-run or grid-sweep hypothesis against a validated
+   `:plumbline/candle-series` and `fx-rate-fn`. Returns [:ok result-map] or [:err ...]."
+  [{:keys [hypothesis/id execution strategy acceptance] :as spec}
+   provenance candle-series fx-rate-fn {:keys [include-curves? run-at run-id]}]
+  (let [param-grid (expand-param-grid (or (:params strategy) {}))
+        bench-key  (:beat-benchmark acceptance)
+        bench-res  (when bench-key
+                     (bt/run-backtest (assoc execution :strategy bench-key)
+                                      candle-series fx-rate-fn))
+        bench-kpis (when (and bench-res (r/ok? bench-res))
+                     (get-in bench-res [1 :kpis]))
+        sweep?     (> (count param-grid) 1)
+        runs       (mapv
+                    (fn [p]
+                      (let [bt-params (merge execution
+                                             {:strategy (:name strategy)}
+                                             (select-keys strategy [:buy :sell])
+                                             p)]
+                        (r/rmap (bt/run-backtest bt-params candle-series fx-rate-fn)
+                                (fn [{:keys [kpis exit-attribution excursion-summary risk-audit risk
+                                             equity-curve drawdown-curve trades warnings]}]
+                                  (cond-> {:run/id            run-id
+                                           :run/at            run-at
+                                           :hypothesis        (assoc-in spec [:strategy :params] p)
+                                           :provenance        provenance
+                                           :verdict           (evaluate-acceptance (or acceptance {}) kpis bench-kpis)
+                                           :kpis              kpis
+                                           :exit-attribution  exit-attribution
+                                           :excursion-summary excursion-summary
+                                           :risk-audit        risk-audit
+                                           :risk              risk
+                                           :trades            trades
+                                           :warnings          (vec (or warnings []))}
+                                    (or include-curves? (not sweep?))
+                                    (assoc :curves {:equity   equity-curve
+                                                    :drawdown drawdown-curve}))))))
+                    param-grid)]
+    (if-let [first-err (first (remove r/ok? runs))]
+      first-err
+      (let [results (mapv second runs)]
+        (r/ok (if sweep?
+                {:schema/version 1
+                 :hypothesis/id  id
+                 :sweep-count    (count results)
+                 :any-passed?    (boolean (some #(get-in % [:verdict :passed?]) results))
+                 :warnings       (vec (or (:warnings (first results)) []))
+                 :runs           results}
+                (assoc (first results) :schema/version 1)))))))
+
+;; ---------- Wave 3 (O6) Pure HOF Analyzers (E13 & E14) ----------
+
+(defn run-sweep
+  "Shared pure HOF: applies each `{:variant :label :transform}` to `base-params`,
+   runs `backtest-fn`, and sequences results via applicative `r/validate-all`."
+  [backtest-fn base-params candle-series fx-rate-fn variants]
+  (r/validate-all
+   (map (fn [{:keys [variant label transform]}]
+          (r/rmap (backtest-fn (transform base-params) candle-series fx-rate-fn)
+                  (fn [res]
+                    {:variant           variant
+                     :label             label
+                     :kpis              (:kpis res)
+                     :risk-audit        (:risk-audit res)
+                     :exit-attribution  (:exit-attribution res)
+                     :excursion-summary (:excursion-summary res)
+                     :trades            (:trades res)}))))
+   variants))
+
+(defn- spec->base-bt-params [spec]
+  (let [exec  (or (:execution spec) {})
+        strat (or (:strategy spec) {})
+        pgrid (expand-param-grid (or (:params strat) {}))]
+    (merge exec
+           {:strategy (or (:name strat) (:strategy exec) :sma-crossover)}
+           (select-keys strat [:buy :sell])
+           (first pgrid))))
+
+(defn- stop->phantom
+  "Converts any active stop spec into a valid static `:phantom` spec
+   (`[:trailing-atr k]` -> `[:atr k]`) so 1R geometry stays identical when stop is ablated."
+  [stop-spec]
+  (when (vector? stop-spec)
+    (case (first stop-spec)
+      :pct          [:pct (double (second stop-spec))]
+      :atr          [:atr (double (second stop-spec))]
+      :trailing-atr [:atr (double (second stop-spec))]
+      nil)))
+
+(defn- resolve-ablation-stop-spec
+  "Extracts the 1R stop spec used across all 3 stop-ablation variants so sizing
+   stays 100% identical across Phantom, EOD-Close Stop, and Intraday-H/L Stop."
+  [risk]
+  (let [stop   (:stop risk)
+        sizing (:sizing risk)
+        ph     (when (and (vector? sizing) (= :risk-r (first sizing)))
+                 (get (nth sizing 2 nil) :phantom))]
+    (cond
+      (and (vector? stop) (not= :none (first stop))) stop
+      (and (vector? ph)   (not= :none (first ph)))   ph
+      :else                                          [:atr 2.0])))
+
+(defn- safe-delta [a b]
+  (when (and (number? a) (number? b))
+    (- (double a) (double b))))
+
+(defn- kpi-deltas [base-kpis variant-kpis]
+  {:delta-trades     (- (long (or (:closed-trade-count variant-kpis) 0))
+                        (long (or (:closed-trade-count base-kpis) 0)))
+   :delta-total-r    (safe-delta (:total-r variant-kpis) (:total-r base-kpis))
+   :delta-avg-r      (safe-delta (:avg-r variant-kpis) (:avg-r base-kpis))
+   :delta-mar        (safe-delta (:mar variant-kpis) (:mar base-kpis))
+   :delta-sqn        (safe-delta (:sqn variant-kpis) (:sqn base-kpis))
+   :delta-max-dd-pct (safe-delta (:max-drawdown-pct variant-kpis) (:max-drawdown-pct base-kpis))
+   :delta-max-consec (- (long (or (:max-consec-losses variant-kpis) 0))
+                        (long (or (:max-consec-losses base-kpis) 0)))})
+
+(defn ablate-stops
+  "Pure HOF analyzer (E13, Cesar Alvarez / Andreas Clenow):
+   Runs 3 backtests with identical 1R position sizing via `run-sweep`:
+     1. :phantom       — No active stop (phantom 1R sizing via `stop->phantom`)
+     2. :eod-stop      — Same stop evaluated at :eod-close
+     3. :intraday-stop — Same stop evaluated at :intraday-hl
+   Returns [:ok {:stop-spec ... :risk-frac ... :rows [...] :verdict ...}] or [:err ...]."
+  ([spec candle-series fx-rate-fn]
+   (ablate-stops bt/run-backtest spec candle-series fx-rate-fn))
+  ([backtest-fn spec candle-series fx-rate-fn]
+   (let [base-params  (spec->base-bt-params spec)
+         base-risk    (bt/normalize-risk-opts base-params)
+         stop-spec    (resolve-ablation-stop-spec base-risk)
+         phantom-spec (or (stop->phantom stop-spec) [:atr 2.0])
+         base-sz      (:sizing base-risk)
+         risk-frac    (if (and (vector? base-sz) (= :risk-r (first base-sz)))
+                        (double (second base-sz))
+                        0.01)
+         cap-pct      (if (and (vector? base-sz) (= :risk-r (first base-sz)))
+                        (double (or (get (nth base-sz 2 nil) :max-notional-pct) 1.0))
+                        1.0)
+         variants     [{:variant   :phantom
+                        :label     "Phantom (No Stop)"
+                        :transform #(assoc % :risk
+                                           (assoc base-risk
+                                                  :eval-mode :intraday-hl
+                                                  :stop      [:none]
+                                                  :target    [:none]
+                                                  :sizing    [:risk-r risk-frac
+                                                              {:phantom          phantom-spec
+                                                               :max-notional-pct cap-pct}]))}
+                       {:variant   :eod-stop
+                        :label     "EOD-Close Stop"
+                        :transform #(assoc % :risk
+                                           (assoc base-risk
+                                                  :eval-mode :eod-close
+                                                  :stop      stop-spec
+                                                  :sizing    [:risk-r risk-frac
+                                                              {:max-notional-pct cap-pct}]))}
+                       {:variant   :intraday-stop
+                        :label     "Intraday H/L Stop"
+                        :transform #(assoc % :risk
+                                           (assoc base-risk
+                                                  :eval-mode :intraday-hl
+                                                  :stop      stop-spec
+                                                  :sizing    [:risk-r risk-frac
+                                                              {:max-notional-pct cap-pct}]))}]]
+     (r/rmap (run-sweep backtest-fn base-params candle-series fx-rate-fn variants)
+             (fn [[phantom eod-res intraday-res]]
+               (let [base-kpis (:kpis phantom)
+                     project   (fn [{:keys [variant label kpis risk-audit]}]
+                                 {:variant             variant
+                                  :label               label
+                                  :kpis                kpis
+                                  :deltas              (kpi-deltas base-kpis kpis)
+                                  :cagr-pct            (:cagr-pct kpis)
+                                  :total-return-pct    (:total-return-pct kpis)
+                                  :max-drawdown-pct    (:max-drawdown-pct kpis)
+                                  :mar                 (:mar kpis)
+                                  :total-r             (:total-r kpis)
+                                  :avg-r               (:avg-r kpis)
+                                  :sqn                 (:sqn kpis)
+                                  :pct-bars-underwater (:pct-bars-underwater kpis)
+                                  :gap-through-stops   (:gap-through-stops risk-audit)
+                                  :closed-trade-count  (:closed-trade-count kpis)})
+                     rows      [(project phantom) (project eod-res) (project intraday-res)]
+                     p-row     (first rows)
+                     i-row     (nth rows 2)
+                     dd-delta  (- (double (or (:max-drawdown-pct p-row) 0.0))
+                                  (double (or (:max-drawdown-pct i-row) 0.0)))
+                     ret-diff  (- (double (or (:total-return-pct i-row) 0.0))
+                                  (double (or (:total-return-pct p-row) 0.0)))
+                     verdict   (cond
+                                 (and (>= dd-delta 2.0) (>= ret-diff -5.0))
+                                 "Tail Shield: stops meaningfully reduced drawdown without choking return"
+                                 (< ret-diff -5.0)
+                                 "Stop Choke: stops cut return materially vs. phantom-sized baseline"
+                                 :else
+                                 "Neutral: stop variants performed similarly to phantom-sized baseline")]
+                 {:stop-spec stop-spec
+                  :risk-frac risk-frac
+                  :rows      rows
+                  :verdict   verdict}))))))
+
+(defn cached-ablate-stops
+  "1-slot cache for Studio (60Hz frame safety): checks `identical?` on `candle-series`
+   and `=` on small `spec` config so Stop Ablation never recomputes per frame."
+  [cache-atom spec candle-series fx-rate-fn]
+  (let [{:keys [prev-series prev-spec val]} @cache-atom]
+    (if (and (identical? prev-series candle-series)
+             (= prev-spec spec))
+      val
+      (let [res (ablate-stops spec candle-series fx-rate-fn)]
+        (reset! cache-atom {:prev-series candle-series :prev-spec spec :val res})
+        res))))
+
+(defn n-bar-edge-ladder
+  "Pure HOF analyzer (E14, Linda Raschke / Kevin Davey — CLI only):
+   Tests raw entry signal edge across fixed holding periods `hold-bars-vec`
+   via `run-sweep` with neutral Phantom-ATR sizing, zero stops, and zero targets.
+   Returns [:ok {:hold-bars ... :stop-spec ... :rows [...]}] or [:err ...]."
+  ([spec candle-series fx-rate-fn hold-bars-vec]
+   (n-bar-edge-ladder bt/run-backtest spec candle-series fx-rate-fn hold-bars-vec))
+  ([backtest-fn spec candle-series fx-rate-fn hold-bars-vec]
+   (if (or (empty? hold-bars-vec)
+           (some #(or (not (integer? %)) (<= (long %) 0)) hold-bars-vec))
+     (r/err :invalid-ladder :hold-bars "hold-bars-vec must be a non-empty vector of positive integers")
+     (let [base-params  (spec->base-bt-params spec)
+           base-risk    (bt/normalize-risk-opts base-params)
+           stop-spec    (resolve-ablation-stop-spec base-risk)
+           phantom-spec (or (stop->phantom stop-spec) [:atr 2.0])
+           variants     (mapv (fn [n-bars]
+                                {:variant   n-bars
+                                 :label     (str n-bars "-bar")
+                                 :transform (fn [p]
+                                              (assoc p :risk
+                                                     (-> base-risk
+                                                         (assoc :stop [:none]
+                                                                :target [:none]
+                                                                :sizing [:risk-r 0.01
+                                                                         {:phantom          phantom-spec
+                                                                          :max-notional-pct 1.0}])
+                                                         (assoc-in [:exit :max-hold-bars] (long n-bars)))))})
+                              hold-bars-vec)]
+       (r/rmap (run-sweep backtest-fn base-params candle-series fx-rate-fn variants)
+               (fn [results]
+                 {:hold-bars (vec hold-bars-vec)
+                  :stop-spec stop-spec
+                  :rows      (mapv (fn [{:keys [variant kpis]}]
+                                     {:hold-bars                   (long variant)
+                                      :closed-trade-count          (:closed-trade-count kpis)
+                                      :win-rate-pct                (:win-rate-pct kpis)
+                                      :avg-r                       (:avg-r kpis)
+                                      :total-r                     (:total-r kpis)
+                                      :sqn                         (:sqn kpis)
+                                      :profit-factor               (:profit-factor kpis)
+                                      :expectancy-r-minus-10pt-win (:expectancy-r-minus-10pt-win kpis)
+                                      :total-return-pct            (:total-return-pct kpis)
+                                      :max-drawdown-pct            (:max-drawdown-pct kpis)})
+                                   results)}))))))
+
+;; ---------- Wave 4 (O7): Unit-Tagged Boundary Validation & Post-Hoc Analyzers ----------
+
+(def default-mae-sweep-grid
+  [[:atr 0.25] [:atr 0.5] [:atr 0.75] [:atr 1.0] [:atr 1.25]
+   [:atr 1.5] [:atr 2.0] [:atr 2.5] [:atr 3.0] [:atr 4.0]])
+
+(def default-e-ratio-horizons [1 3 5 10 20])
+
+(defn validate-atr-stop-spec
+  "Validates a unit-tagged ATR stop specification `[:atr k]` with finite `k > 0`."
+  [spec]
+  (cond
+    (not (and (vector? spec) (= 2 (count spec))))
+    (r/err :invalid-stop-spec :stop-spec
+           (str "Expected unit-tagged vector [:atr k], got: " (pr-str spec)))
+
+    (not= :atr (first spec))
+    (r/err :invalid-unit-tag :stop-spec
+           (str "Expected :atr unit tag, got: " (pr-str (first spec))))
+
+    (not (and (number? (second spec))
+              (m/finite-num? (second spec))
+              (pos? (double (second spec)))))
+    (r/err :non-positive-atr-k :stop-spec
+           (str "ATR stop multiple k must be finite and > 0, got: " (pr-str (second spec))))
+
+    :else
+    (r/ok [:atr (double (second spec))])))
+
+(defn validate-o7-inputs
+  "Applicative boundary validator (O7 ADR 2.3): accumulates all invalid O7 parameter
+   errors (`:k-specs`, `:stop-spec`, `:horizons`, `:pad`, `:post-exit-bars`) in one pass."
+  [{:keys [k-specs stop-spec horizons pad post-exit-bars] :as opts}]
+  (let [checks
+        (cond-> []
+          (contains? opts :k-specs)
+          (conj (fn []
+                  (if (or (not (sequential? k-specs)) (empty? k-specs))
+                    (r/err :empty-k-specs :k-specs "k-specs must be a non-empty sequence of [:atr k]")
+                    (r/validate-all (map validate-atr-stop-spec) k-specs))))
+
+          (contains? opts :stop-spec)
+          (conj (fn [] (validate-atr-stop-spec stop-spec)))
+
+          (contains? opts :horizons)
+          (conj (fn []
+                  (if (or (not (sequential? horizons))
+                          (empty? horizons)
+                          (some #(or (not (integer? %)) (<= (long %) 0)) horizons))
+                    (r/err :invalid-horizons :horizons "horizons must be a non-empty sequence of positive integers")
+                    (r/ok (mapv long horizons)))))
+
+          (contains? opts :pad)
+          (conj (fn []
+                  (if (or (not (integer? pad)) (neg? (long pad)))
+                    (r/err :invalid-pad :pad "pad must be a non-negative integer")
+                    (r/ok (long pad)))))
+
+          (contains? opts :post-exit-bars)
+          (conj (fn []
+                  (if (or (not (integer? post-exit-bars)) (neg? (long post-exit-bars)))
+                    (r/err :invalid-post-exit-bars :post-exit-bars "post-exit-bars must be a non-negative integer")
+                    (r/ok (long post-exit-bars))))))]
+    (if (empty? checks)
+      (r/ok opts)
+      (r/rmap (r/validate-all (map (fn [f] (f))) checks)
+              (constantly opts)))))
+
+(defn- detect-sweep-plateau
+  "Finds the widest stable expectancy plateau across non-slippage-distorted rows
+   (`k >= 0.50`), rejecting sharp single-step needle spikes (Bergstrom / Dave & Michael)."
+  [rows]
+  (let [cand (vec (filter (fn [row]
+                            (and (not (:slippage-distorted? row))
+                                 (some? (:expectancy-atr row))))
+                          rows))
+        nc   (count cand)]
+    (cond
+      (zero? nc)
+      {:plateau-lo nil :plateau-hi nil :best-stable-k nil :spike-rejected? false}
+
+      (< nc 3)
+      (let [best (apply max-key #(double (:expectancy-atr %)) cand)]
+        {:plateau-lo      (:k (first cand))
+         :plateau-hi      (:k (last cand))
+         :best-stable-k   (:k best)
+         :spike-rejected? false})
+
+      :else
+      (let [scored
+            (mapv (fn [i]
+                    (let [e-lo  (double (:expectancy-atr (nth cand (dec i))))
+                          e-mid (double (:expectancy-atr (nth cand i)))
+                          e-hi  (double (:expectancy-atr (nth cand (inc i))))
+                          n-min (min e-lo e-mid e-hi)
+                          n-max (max e-lo e-mid e-hi)
+                          spike? (and (pos? n-max) (< (/ n-min n-max) 0.80))]
+                      {:idx     i
+                       :k       (:k (nth cand i))
+                       :e-mid   e-mid
+                       :floor   n-min
+                       :spike?  spike?}))
+                  (range 1 (dec nc)))
+            stable     (vec (remove :spike? scored))
+            pool       (if (seq stable) stable scored)
+            best-cell  (apply max-key :floor pool)
+            best-floor (double (:floor best-cell))
+            best-idx   (long (:idx best-cell))
+            lo-idx     (loop [i best-idx]
+                         (if (and (pos? i)
+                                  (>= (double (:expectancy-atr (nth cand (dec i))))
+                                      (- best-floor 1e-9)))
+                           (recur (dec i))
+                           i))
+            hi-idx     (loop [i best-idx]
+                         (if (and (< (inc i) nc)
+                                  (>= (double (:expectancy-atr (nth cand (inc i))))
+                                      (- best-floor 1e-9)))
+                           (recur (inc i))
+                           i))]
+        {:plateau-lo      (:k (nth cand lo-idx))
+         :plateau-hi      (:k (nth cand hi-idx))
+         :best-stable-k   (:k best-cell)
+         :spike-rejected? (boolean (some :spike? scored))}))))
+
+(defn mae-stop-sweep
+  "Single-pass MAE Stop-Sweep ('4-Chart Shortcut', O7 ADR 2.3 / E5).
+   Accepts closed trades and unit-tagged `k-specs` `[[:atr 0.5] [:atr 1.0] ...]`.
+   - Flags `k < 0.50` as `:slippage-distorted? true`.
+   - Enforces E103 Two-Pass Guard (rejects joint `:target-grid` / `:joint-target?`).
+   - Detects neighborhood expectancy plateau `[plateau-lo, plateau-hi]`."
+  ([closed-trades k-specs]
+   (mae-stop-sweep closed-trades k-specs {}))
+  ([closed-trades k-specs {:keys [slip-atr target-grid joint-target?]}]
+   (cond
+     (or joint-target? (some? target-grid))
+     (r/err :joint-stop-target-blocked :target
+            "E103 Two-Pass Guard: lock stop via verify-mae-stop-k before sweeping MFE targets")
+
+     :else
+     (r/rbind
+      (validate-o7-inputs {:k-specs k-specs})
+      (fn [_]
+        (let [sorted-specs (vec (sort-by #(double (second %)) k-specs))
+              closed       (vec (filter #(some? (:pnl %)) closed-trades))
+              valid        (vec (filter #(some? (:atr-excursion %)) closed))
+              skipped      (- (count closed) (count valid))
+              n            (count valid)
+              n-winners    (count (filter #(pos? (double (or (:pnl %) 0.0))) valid))
+              slip         (double (or slip-atr 0.0))
+              rows
+              (mapv
+               (fn [[_ k-raw]]
+                 (let [k (double k-raw)
+                       acc (reduce
+                            (fn [a t]
+                              (let [{:keys [mae-atr gross-pnl-atr]} (:atr-excursion t)
+                                    ma       (double mae-atr)
+                                    gp       (double (or gross-pnl-atr 0.0))
+                                    orig-win (pos? (double (or (:pnl t) 0.0)))
+                                    stopped? (>= ma k)
+                                    sim-atr  (if stopped? (- (- k) slip) gp)
+                                    amb-hit? (and stopped? (= :same-bar-ambig (:excursion-order t)))]
+                                {:tot-atr     (+ (double (:tot-atr a)) sim-atr)
+                                 :stopped     (+ (long (:stopped a)) (if stopped? 1 0))
+                                 :choked-wins (+ (long (:choked-wins a)) (if (and stopped? orig-win) 1 0))
+                                 :sim-wins    (+ (long (:sim-wins a)) (if (pos? sim-atr) 1 0))
+                                 :amb-hits    (+ (long (:amb-hits a)) (if amb-hit? 1 0))}))
+                            {:tot-atr 0.0 :stopped 0 :choked-wins 0 :sim-wins 0 :amb-hits 0}
+                            valid)]
+                   {:stop-spec           [:atr k]
+                    :k                   k
+                    :total-profit-atr    (double (:tot-atr acc))
+                    :pct-stopped         (if (pos? n) (* 100.0 (/ (double (:stopped acc)) (double n))) 0.0)
+                    :pct-winners-choked  (if (pos? n-winners)
+                                           (* 100.0 (/ (double (:choked-wins acc)) (double n-winners)))
+                                           0.0)
+                    :win-rate-pct        (when (pos? n) (* 100.0 (/ (double (:sim-wins acc)) (double n))))
+                    :expectancy-atr      (when (pos? n) (/ (double (:tot-atr acc)) (double n)))
+                    :ambiguous-hits      (long (:amb-hits acc))
+                    :slippage-distorted? (< k 0.50)}))
+               sorted-specs)
+              plateau (detect-sweep-plateau rows)]
+          (r/ok (merge {:rows             rows
+                        :n-trades         n
+                        :skipped-zero-atr skipped
+                        :low-n-warning?   (< n 30)
+                        :critical-n?      (< n 15)}
+                       plateau))))))))
+
+(defn- realized-atr-metrics
+  "Computes realized ATR expectancy/profit/win-rate from stateful closed trades."
+  [closed-trades]
+  (let [valid (vec (filter #(and (some? (:pnl %)) (some? (:atr-excursion %))) closed-trades))
+        n     (count valid)
+        tot   (reduce + 0.0 (map #(double (or (get-in % [:atr-excursion :gross-pnl-atr]) 0.0)) valid))
+        wins  (count (filter #(pos? (double (or (:pnl %) 0.0))) valid))]
+    {:n-valid-atr      n
+     :total-profit-atr tot
+     :expectancy-atr   (when (pos? n) (/ tot (double n)))
+     :win-rate-pct     (when (pos? n) (* 100.0 (/ (double wins) (double n))))}))
+
+(defn verify-mae-stop-k
+  "Unanimous 5/5 E6 ('Shortcut-vs-Reality Diff', O7 ADR 2.3):
+   Delegates directly to O6's stateful `run-sweep` + `stop->phantom` geometry at
+   unit-tagged `[:atr k]` under `:intraday-hl` stop-first, comparing the single-pass
+   `mae-stop-sweep` projection against stateful reality."
+  ([spec candle-series fx-rate-fn stop-spec]
+   (verify-mae-stop-k bt/run-backtest spec candle-series fx-rate-fn stop-spec))
+  ([backtest-fn spec candle-series fx-rate-fn stop-spec]
+   (r/rbind
+    (validate-atr-stop-spec stop-spec)
+    (fn [[_ k]]
+      (let [base-params  (spec->base-bt-params spec)
+            base-risk    (bt/normalize-risk-opts base-params)
+            base-sz      (:sizing base-risk)
+            risk-r?      (and (vector? base-sz) (= :risk-r (first base-sz)))
+            risk-frac    (if risk-r? (double (second base-sz)) 0.01)
+            cap-pct      (if risk-r?
+                           (double (or (get (nth base-sz 2 nil) :max-notional-pct) 1.0))
+                           1.0)
+            phantom-spec (or (when risk-r? (get (nth base-sz 2 nil) :phantom))
+                             (stop->phantom (:stop base-risk))
+                             [:atr k])
+            base-sizing  (if risk-r?
+                           [:risk-r risk-frac {:phantom          phantom-spec
+                                               :max-notional-pct cap-pct}]
+                           base-sz)
+            ver-sizing   (if risk-r?
+                           [:risk-r risk-frac {:max-notional-pct cap-pct}]
+                           base-sz)
+            variants     [{:variant   :baseline
+                           :label     "Baseline (Unstopped)"
+                           :transform #(assoc % :risk
+                                              (assoc base-risk
+                                                     :eval-mode :intraday-hl
+                                                     :stop      [:none]
+                                                     :target    [:none]
+                                                     :sizing    base-sizing))}
+                          {:variant   :verified
+                           :label     (format "Verified ATR({:.2f})" (double k))
+                           :transform #(assoc % :risk
+                                              (assoc base-risk
+                                                     :eval-mode :intraday-hl
+                                                     :stop      [:atr k]
+                                                     :sizing    ver-sizing))}]]
+        (r/rbind
+         (run-sweep backtest-fn base-params candle-series fx-rate-fn variants)
+         (fn [[base-res ver-res]]
+           (r/rmap
+            (mae-stop-sweep (:trades base-res) [[:atr k]])
+            (fn [sweep-res]
+              (let [proj      (first (:rows sweep-res))
+                    ver-atr   (realized-atr-metrics (:trades ver-res))
+                    ver-kpis  (:kpis ver-res)
+                    base-kpis (:kpis base-res)
+                    gap-drag  (reduce + 0.0 (map #(double (or (:gap-drag-r %) 0.0))
+                                                 (or (:exit-attribution ver-res) [])))
+                    verified  {:closed-trade-count (:closed-trade-count ver-kpis)
+                               :n-valid-atr        (:n-valid-atr ver-atr)
+                               :total-profit-atr   (:total-profit-atr ver-atr)
+                               :expectancy-atr     (:expectancy-atr ver-atr)
+                               :win-rate-pct       (:win-rate-pct ver-atr)
+                               :total-r            (:total-r ver-kpis)
+                               :avg-r              (:avg-r ver-kpis)
+                               :max-drawdown-pct   (:max-drawdown-pct ver-kpis)
+                               :gap-through-stops  (get-in ver-res [:risk-audit :gap-through-stops] 0)
+                               :gap-drag-r         gap-drag}]
+                {:stop-spec            [:atr k]
+                 :projected            proj
+                 :verified             verified
+                 :delta-expectancy-atr (safe-delta (:expectancy-atr verified)
+                                                   (:expectancy-atr proj))
+                 :gap-drag-r           gap-drag
+                 :reentry-trade-delta  (- (long (or (:closed-trade-count ver-kpis) 0))
+                                          (long (or (:closed-trade-count base-kpis) 0)))}))))))))))
+
+(defn compute-e-ratio
+  "Volatility-normalized uncensored Entry E-Ratio(h) across forward horizons `horizons`
+   (O7 ADR 2.3 / E7, Bergstrom). Distinct from `:excursion-summary :lifetime-mfe-mae-ratio`.
+   Shares `n-bar-edge-ladder`'s horizon grid and guarantees Law 12 (monotonic cumulative MFE_h/MAE_h)."
+  ([candle-series closed-trades]
+   (compute-e-ratio candle-series closed-trades default-e-ratio-horizons))
+  ([candle-series closed-trades horizons]
+   (r/rbind
+    (validate-o7-inputs {:horizons horizons})
+    (fn [_]
+      (let [candles (m/series-candles candle-series)
+            n-bars  (count candles)
+            hs      (vec (sort (distinct (map long horizons))))
+            max-h   (long (last hs))
+            valid   (vec (filter (fn [t]
+                                   (and (some? (:pnl t))
+                                        (some? (:atr-excursion t))
+                                        (some? (:entry-bar-idx t))
+                                        (< (long (:entry-bar-idx t)) n-bars)))
+                                 closed-trades))
+            ;; Per-trade uncensored forward scan up to max-h
+            per-trade-paths
+            (mapv
+             (fn [t]
+               (let [idx0   (long (:entry-bar-idx t))
+                     ep     (double (or (:entry-px t) (:entry-price t)))
+                     ea     (double (get-in t [:atr-excursion :entry-atr]))
+                     short? (= :short (:direction t))
+                     limit  (min (dec n-bars) (+ idx0 max-h))]
+                 (loop [j idx0, min-p ep, max-p ep, prev-c ep, path-len 0.0, by-h {}]
+                   (if (> j limit)
+                     by-h
+                     (let [b        (nth candles j)
+                           lo       (double (:l b))
+                           hi       (double (:h b))
+                           cl       (double (:c b))
+                           min1     (min min-p lo)
+                           max1     (max max-p hi)
+                           plen1    (if (= j idx0)
+                                      (cpp/fabs (- cl ep))
+                                      (+ path-len (cpp/fabs (- cl prev-c))))
+                           h-step   (- j idx0)
+                           h-entry  (when (and (pos? h-step) (some #(= h-step %) hs))
+                                      (let [adv (max 0.0 (if short? (- max1 ep) (- ep min1)))
+                                            fav (max 0.0 (if short? (- ep min1) (- max1 ep)))
+                                            pe  (if (pos? plen1)
+                                                  (/ (cpp/fabs (- cl ep)) plen1)
+                                                  0.0)]
+                                        {:mae-atr (/ adv ea)
+                                         :mfe-atr (/ fav ea)
+                                         :path-eff pe}))]
+                       (recur (inc j) min1 max1 cl plen1
+                              (if h-entry (assoc by-h h-step h-entry) by-h)))))))
+             valid)
+            rows
+            (mapv
+             (fn [h]
+               (let [samples  (keep #(get % h) per-trade-paths)
+                     cnt      (count samples)
+                     mean-mfe (when (pos? cnt)
+                                (/ (reduce + 0.0 (map #(double (:mfe-atr %)) samples))
+                                   (double cnt)))
+                     mean-mae (when (pos? cnt)
+                                (/ (reduce + 0.0 (map #(double (:mae-atr %)) samples))
+                                   (double cnt)))
+                     er       (when (and mean-mfe mean-mae (> (double mean-mae) 1e-12))
+                                (/ (double mean-mfe) (double mean-mae)))
+                     pe       (when (pos? cnt)
+                                (/ (reduce + 0.0 (map #(double (:path-eff %)) samples))
+                                   (double cnt)))]
+                 {:h               h
+                  :n               cnt
+                  :mean-mfe-atr    mean-mfe
+                  :mean-mae-atr    mean-mae
+                  :e-ratio         (when (and er (m/finite-num? er)) er)
+                  :path-efficiency pe
+                  :low-n-warning?  (< cnt 30)
+                  :critical-n?     (< cnt 15)}))
+             hs)]
+        (r/ok {:horizons        hs
+               :rows            rows
+               :per-trade-paths per-trade-paths}))))))
+
+(defn- drop-top-k-winners-stats [closed k]
+  (let [n-all    (count closed)
+        winners  (->> closed
+                      (map-indexed vector)
+                      (filter #(pos? (double (or (:pnl (second %)) 0.0))))
+                      (sort-by #(- (double (:pnl (second %))))))
+        drop-ids (set (map first (take k winners)))
+        kept     (keep-indexed (fn [i t] (when-not (contains? drop-ids i) t)) closed)
+        n-kept   (count kept)
+        tot-pnl  (reduce + 0.0 (map #(double (or (:pnl %) 0.0)) kept))
+        r-vals   (keep #(when (and (some? (:realized-r %)) (m/finite-num? (:realized-r %)))
+                          (double (:realized-r %)))
+                       kept)
+        rc       (count r-vals)
+        tot-r    (when (pos? rc) (reduce + 0.0 r-vals))]
+    {:removed-k   (min k (count winners))
+     :remaining-n n-kept
+     :total-pnl   tot-pnl
+     :avg-pnl     (when (pos? n-kept) (/ tot-pnl (double n-kept)))
+     :total-r     tot-r
+     :avg-r       (when (pos? rc) (/ (double tot-r) (double rc)))
+     :original-n  n-all}))
+
+(defn annotate-forensic-trades
+  "Strictly post-hoc forensic audit (O7 ADR 2.3 / E10, Dante / Brandt / Griff).
+   Never touches `step-bar`: scans strictly past `:exit-bar-idx` on `:stop` exits
+   to tag `:stopped-then-ran?`, flags `:round-tripper?`, and computes Top-1/3/5
+   winner removal fragility deltas."
+  ([candle-series closed-trades]
+   (annotate-forensic-trades candle-series closed-trades {}))
+  ([candle-series closed-trades {:keys [post-exit-bars round-trip-r-min
+                                        round-trip-atr-min stopped-ran-atr-min]
+                                 :or   {post-exit-bars      10
+                                        round-trip-r-min    1.5
+                                        round-trip-atr-min  2.0
+                                        stopped-ran-atr-min 1.5}}]
+   (r/rbind
+    (validate-o7-inputs {:post-exit-bars post-exit-bars})
+    (fn [_]
+      (let [candles  (m/series-candles candle-series)
+            n-bars   (count candles)
+            k-post   (long post-exit-bars)
+            closed   (vec (filter #(some? (:pnl %)) closed-trades))
+            stop-set #{:stop :gap-stop :eod-stop-open :eod-stop-close}
+            annotated
+            (vec
+             (map-indexed
+              (fn [idx t]
+                (let [pnl     (double (or (:pnl t) 0.0))
+                      mfe-r   (get-in t [:r-excursion :mfe-r])
+                      mfe-atr (get-in t [:atr-excursion :mfe-atr])
+                      ea      (get-in t [:atr-excursion :entry-atr])
+                      ep      (double (or (:entry-px t) (:entry-price t) 0.0))
+                      short?  (= :short (:direction t))
+                      rt?     (boolean
+                               (and (<= pnl 0.0)
+                                    (or (and (some? mfe-r) (>= (double mfe-r) (double round-trip-r-min)))
+                                        (and (some? mfe-atr) (>= (double mfe-atr) (double round-trip-atr-min))))))
+                      stop-ex? (contains? stop-set (:exit-reason t))
+                      ex-idx   (when (some? (:exit-bar-idx t)) (long (:exit-bar-idx t)))
+                      post-mfe (when (and stop-ex? (pos? k-post) (some? ex-idx) (some? ea) (> (double ea) 1e-12))
+                                 (let [start-j (inc ex-idx)
+                                       end-j   (min (dec n-bars) (+ ex-idx k-post))]
+                                   (if (> start-j end-j)
+                                     0.0
+                                     (let [best-fav (loop [j start-j, best 0.0]
+                                                      (if (> j end-j)
+                                                        best
+                                                        (let [b    (nth candles j)
+                                                              fav  (if short?
+                                                                     (- ep (double (:l b)))
+                                                                     (- (double (:h b)) ep))]
+                                                          (recur (inc j) (max best fav)))))]
+                                       (/ best-fav (double ea))))))
+                      str?     (boolean (and (some? post-mfe)
+                                             (>= (double post-mfe) (double stopped-ran-atr-min))))]
+                  (assoc t
+                         :trade-idx         idx
+                         :round-tripper?    rt?
+                         :post-exit-mfe-atr post-mfe
+                         :stopped-then-ran? str?)))
+              closed))
+            rt-trades   (filter :round-tripper? annotated)
+            stop-trades (filter #(contains? stop-set (:exit-reason %)) annotated)
+            str-trades  (filter :stopped-then-ran? annotated)
+            rt-giveback (reduce + 0.0 (map #(double (or (get-in % [:atr-excursion :giveback-atr]) 0.0))
+                                           rt-trades))
+            base-stats  (drop-top-k-winners-stats annotated 0)
+            frag-audit  {:baseline              base-stats
+                         :without-top-1         (drop-top-k-winners-stats annotated 1)
+                         :without-top-3         (drop-top-k-winners-stats annotated 3)
+                         :without-top-5         (drop-top-k-winners-stats annotated 5)
+                         :round-tripper-count   (count rt-trades)
+                         :round-tripper-giveback-atr rt-giveback
+                         :stop-exit-count       (count stop-trades)
+                         :stopped-then-ran-count (count str-trades)
+                         :stopped-then-ran-pct  (if (pos? (count stop-trades))
+                                                  (* 100.0 (/ (double (count str-trades))
+                                                              (double (count stop-trades))))
+                                                  0.0)}]
+        (r/ok {:trades          annotated
+               :fragility-audit frag-audit}))))))
+
+(defn cached-o7-analytics
+  "1-slot cache for Studio (60Hz frame safety): computes `mae-stop-sweep`,
+   `compute-e-ratio`, and `annotate-forensic-trades` only when `bt-res` or
+   `candle-series` identity changes."
+  [cache-atom candle-series bt-res]
+  (let [{:keys [prev-series prev-bt val]} @cache-atom]
+    (if (and (identical? prev-series candle-series)
+             (identical? prev-bt bt-res))
+      val
+      (let [trades    (:trades bt-res)
+            sweep-res (mae-stop-sweep trades default-mae-sweep-grid)
+            er-res    (compute-e-ratio candle-series trades default-e-ratio-horizons)
+            for-res   (annotate-forensic-trades candle-series trades)
+            out       {:mae-sweep       (when (r/ok? sweep-res) (second sweep-res))
+                       :e-ratio         (when (r/ok? er-res) (second er-res))
+                       :forensic-trades (if (r/ok? for-res) (:trades (second for-res)) [])
+                       :fragility-audit (when (r/ok? for-res) (:fragility-audit (second for-res)))}]
+        (reset! cache-atom {:prev-series candle-series :prev-bt bt-res :val out})
+        out))))
+
+(defn cached-verify-stop
+  "1-slot cache for Studio's explicit `Verify Stop` action (E6)."
+  [cache-atom spec candle-series fx-rate-fn stop-spec]
+  (let [{:keys [prev-series prev-spec prev-stop val]} @cache-atom]
+    (if (and (identical? prev-series candle-series)
+             (= prev-spec spec)
+             (= prev-stop stop-spec))
+      val
+      (let [res (verify-mae-stop-k spec candle-series fx-rate-fn stop-spec)]
+        (reset! cache-atom {:prev-series candle-series
+                            :prev-spec   spec
+                            :prev-stop   stop-spec
+                            :val         res})
+        res))))
+
+
+

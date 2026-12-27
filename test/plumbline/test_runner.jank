@@ -1,0 +1,48 @@
+(ns plumbline.test-runner
+  (:require [plumbline.core.backtest-experiment-test :as bt-test]
+            [plumbline.core.backtest-laws-test :as bt-laws-test]
+            [plumbline.core.fx-timeseries-test :as fx-ts-test]
+            [plumbline.core.model-api-venue-test :as mav-test]
+            [plumbline.core.scenarios :as sc]
+            [plumbline.core.screensaver-test :as ss-test]
+            [plumbline.core.tape-test :as tape-test]
+            [plumbline.core.transport-sm-test :as sm-test]
+            [plumbline.core.ui-surfaces-test :as ui-test]))
+
+(defn -main [& _args]
+  (let [passed (atom 0)
+        failed (atom 0)
+        check! (fn [label expected actual]
+                 (if (= expected actual)
+                   (do (swap! passed inc)
+                       (println "ok  " label))
+                   (do (swap! failed inc)
+                       (println "FAIL" label
+                                "expected" (pr-str expected)
+                                "got" (pr-str actual)))))]
+    (println "==> model / api / venue tests")
+    (mav-test/run-tests check!)
+    (println "==> backtest / experiment tests")
+    (bt-test/run-tests check!)
+    (println "==> wave3 monoid & algebraic law property tests")
+    (bt-laws-test/run-tests check!)
+    (println "==> transport-sm / projection tests")
+    (sm-test/run-tests check!)
+    (println "==> ui-facade surface & observation-law tests")
+    (ui-test/run-tests check!)
+    (println "==> screensaver state & animation tests")
+    (ss-test/run-tests check!)
+    (println "==> wave2 microsecond tape tests")
+    (tape-test/run-tests check!)
+    (println "==> rfc1 historical fx timeseries tests")
+    (fx-ts-test/run-tests check!)
+    (println "==> acceptance scenario catalog (kit.scenarios)")
+    (doseq [[sname ok?] (sc/run-catalog)]
+      (check! (str "scenario: " sname) true ok?))
+    (check! "podcast workflow recorded gaps count (Gaps #1-#9 closed in Waves 1, 3 & 4)" 10 (count (sc/recorded-gaps)))
+    (check! "podcast remaining gaps numbered [10..19]"
+            [10 11 12 13 14 15 16 17 18 19]
+            (mapv :id (sc/recorded-gaps)))
+    (println (str "\nTotal: " @passed " passed, " @failed " failed"))
+    (when (pos? @failed)
+      (cpp/std.exit 1))))
