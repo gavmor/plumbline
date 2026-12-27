@@ -1,0 +1,159 @@
+(ns plumbline.core.validation-views
+  "Pure zero-FFI EDN plot/table projections for Wave 5 (O8) Validation Studio views:
+   - `wfa-view`: stitched OOS equity curve, fold boundaries, fold table, WFE banner
+   - `mc-view`: DD histogram bars, p50/p95/p99 vertical markers, Safe-F / CAR-25 cards
+   - `plateau-view`: Ehlers descending profile bars + 50th-pct vline + Alvarez 2D cell table
+   - `regimes-stress-view`: calendar-period reset rows, rolling N-trade bars, Outlier Stress table."
+  (:require [clojure.string :as str]
+            [plumbline.core.model :as m]))
+
+(defn- fmt1 [x] (if (and (some? x) (m/finite-num? x)) (format "{:.1f}" (double x)) "N/A"))
+(defn- fmt2 [x] (if (and (some? x) (m/finite-num? x)) (format "{:.2f}" (double x)) "N/A"))
+(defn- fmt-pct [x] (if (and (some? x) (m/finite-num? x)) (format "{:+.2f}%" (double x)) "N/A"))
+
+(defn wfa-view
+  "Projects a `validation/run-walk-forward` result into pure EDN plot & table data."
+  [wfa-res]
+  (if-not (map? wfa-res)
+    {:empty? true :summary "Click Run WFA to validate out-of-sample Walk-Forward efficiency."}
+    (let [{:keys [fold-count folds stitched-oos-curve stitched-oos-return-pct
+                  stitched-max-dd-pct wfe anchored? objective warnings]} wfa-res
+          xs     (mapv #(double (:t-sec %)) stitched-oos-curve)
+          ys     (mapv #(double (:v %)) stitched-oos-curve)
+          bounds (vec (keep (fn [{:keys [oos-start]}]
+                              (when (and (seq stitched-oos-curve) (< oos-start (count stitched-oos-curve)))
+                                nil))
+                            folds))
+          fold-t (vec (keep (fn [idx]
+                              (when (and (pos? idx) (< idx (count folds)))
+                                (let [f (nth folds idx)
+                                      pos-i (reduce + 0 (map :oos-bars (take idx folds)))]
+                                  (when (< pos-i (count stitched-oos-curve))
+                                    (double (:t-sec (nth stitched-oos-curve pos-i)))))))
+                            (range (count folds))))
+          grade  (cond
+                   (nil? wfe)             :na
+                   (>= (double wfe) 0.50) :pass
+                   (>= (double wfe) 0.25) :warn
+                   :else                  :fail)]
+      {:empty?        (empty? xs)
+       :title         (format "Walk-Forward Stitched OOS Equity ({}, {} folds)"
+                              (if anchored? "Anchored" "Rolling") (long fold-count))
+       :summary       (format "WFE: {} | OOS Return: {} | OOS MaxDD: -{}% | Obj: {}"
+                              (fmt2 wfe) (fmt-pct stitched-oos-return-pct)
+                              (fmt2 stitched-max-dd-pct) (name (or objective :sharpe)))
+       :wfe           wfe
+       :wfe-grade     grade
+       :xs            xs
+       :ys            ys
+       :fold-vlines   fold-t
+       :rows          (mapv (fn [{:keys [fold chosen-params is-return-pct oos-return-pct
+                                         is-trades oos-trades oos-max-dd-pct]}]
+                              {:fold    (inc (long fold))
+                               :params  (pr-str chosen-params)
+                               :is-ret  (fmt-pct is-return-pct)
+                               :oos-ret (fmt-pct oos-return-pct)
+                               :trades  (format "{}/{}" (long is-trades) (long oos-trades))
+                               :oos-dd  (format "-{}%" (fmt2 oos-max-dd-pct))})
+                            folds)
+       :warnings      (vec (or warnings []))})))
+
+(defn mc-view
+  "Projects a `validation/run-monte-carlo` result into pure EDN histogram + Safe-F summary."
+  [mc-res]
+  (if-not (map? mc-res)
+    {:empty? true :summary "Click Run MC to bootstrap Risk of Ruin, 95th-pct DD, and Safe-F."}
+    (let [{:keys [trials seed trade-count dd-median-pct dd-p95-pct dd-p99-pct
+                  risk-of-ruin-pct safe-f car-25 max-dd-limit-pct prob-limit-pct
+                  dd-histogram warnings]} mc-res
+          bx (mapv #(double (:bin-mid %)) dd-histogram)
+          by (mapv #(double (:count %)) dd-histogram)]
+      {:empty?       (empty? bx)
+       :title        (format "Monte Carlo Max Drawdown Distribution ({} trials, seed={})"
+                             (long trials) (long seed))
+       :summary      (format "DD p50/p95/p99: {}% / {}% / {}% | Ruin(>{}%): {}% | Safe-F: {} | CAR-25: {}%"
+                             (fmt1 dd-median-pct) (fmt1 dd-p95-pct) (fmt1 dd-p99-pct)
+                             (fmt1 max-dd-limit-pct) (fmt1 risk-of-ruin-pct)
+                             (fmt2 safe-f) (fmt1 car-25))
+       :bar-xs       bx
+       :bar-ys       by
+       :dd-p50       dd-median-pct
+       :dd-p95       dd-p95-pct
+       :dd-p99       dd-p99-pct
+       :dd-limit     max-dd-limit-pct
+       :safe-f       safe-f
+       :car-25       car-25
+       :ruin-pct     risk-of-ruin-pct
+       :prob-limit   prob-limit-pct
+       :trade-count  trade-count
+       :warnings     (vec (or warnings []))})))
+
+(defn plateau-view
+  "Projects a `validation/analyze-parameter-plateau` result into pure Ehlers bars + Alvarez table."
+  [plat-res]
+  (if-not (map? plat-res)
+    {:empty? true :summary "Click Run Plateau to test parameter stability and Ehlers Median/Peak ratio."}
+    (let [{:keys [median-to-peak-ratio grid-grade plateau-score peak-cell
+                  recommended-cell cells sorted-scores warnings]} plat-res
+          n   (count sorted-scores)
+          xs  (mapv #(double (inc %)) (range n))
+          ys  (mapv double sorted-scores)
+          mid (* 0.5 (double (inc n)))
+          rec-lbl (if recommended-cell (pr-str (:params recommended-cell)) "None (all cliffs)")]
+      {:empty?       (empty? xs)
+       :title        "Ehlers Parameter Profile (Descending Cell Scores & 50th Percentile)"
+       :summary      (format "Median/Peak: {} ({}) | Plateau Score: {} | Recommended: {}"
+                             (fmt2 median-to-peak-ratio) (str/upper-case (name (or grid-grade :cliff)))
+                             (fmt2 plateau-score) rec-lbl)
+       :grid-grade   grid-grade
+       :bar-xs       xs
+       :bar-ys       ys
+       :median-vline mid
+       :rows         (mapv (fn [{:keys [idx params score neighbor-mean neighbor-stability cell-class]}]
+                             (let [is-rec?  (and recommended-cell (= idx (:idx recommended-cell)))
+                                   is-peak? (and peak-cell (= idx (:idx peak-cell)))]
+                               {:params    (str (when is-rec? "* ") (when is-peak? "^ ") (pr-str params))
+                                :score     (fmt-pct score)
+                                :nbr-mean  (fmt-pct neighbor-mean)
+                                :stability (fmt2 neighbor-stability)
+                                :class     (str/upper-case (name cell-class))
+                                :class-kw  cell-class}))
+                           (sort-by #(- (double (:score %))) cells))
+       :warnings     (vec (or warnings []))})))
+
+(defn regimes-stress-view
+  "Projects `validation/compute-period-regimes` into period reset table, rolling regime bars,
+   and Outlier-Removal Stress summary."
+  [reg-res]
+  (if-not (map? reg-res)
+    {:empty? true :summary "Run a backtest to inspect Period Regimes, State Exposure, and Outlier Stress."}
+    (let [{:keys [rolling-window rolling-regimes yearly-curves time-in-market-pct
+                  bar-count long-bars outlier-sensitivity]} reg-res
+          rxs (mapv #(double (:end-idx %)) rolling-regimes)
+          rys (mapv #(double (:win-rate-pct %)) rolling-regimes)
+          os  outlier-sensitivity]
+      {:empty?        false
+       :title         (format "Rolling {}-Trade Win Rate Regime (%)" (long rolling-window))
+       :summary       (format "Time in Market: {}% ({}/{} bars) | Full: {} | Ex-Top-1: {} | Ex-Top-3: {} | Ex-Worst-1: {}"
+                              (fmt1 time-in-market-pct) (long long-bars) (long bar-count)
+                              (fmt-pct (:return-full-pct os))
+                              (fmt-pct (:return-ex-top-1 os))
+                              (fmt-pct (:return-ex-top-3 os))
+                              (fmt-pct (:return-ex-worst-1 os)))
+       :outlier-dep?  (boolean (:outlier-dependent? os))
+       :rolling-xs    rxs
+       :rolling-ys    rys
+       :period-rows   (mapv (fn [{:keys [period bars return-pct max-drawdown-pct]}]
+                              {:period period
+                               :bars   (long bars)
+                               :return (fmt-pct return-pct)
+                               :max-dd (format "-{}%" (fmt2 max-drawdown-pct))})
+                            yearly-curves)
+       :stress-rows   [{:case "Full Strategy" :ret (fmt-pct (:return-full-pct os))
+                        :note (if (:top-1-share-pct os)
+                                (format "Top-1 share: {}%" (fmt1 (:top-1-share-pct os)))
+                                "-")}
+                       {:case "Ex Top 1 Winner" :ret (fmt-pct (:return-ex-top-1 os)) :note "Single-outlier check"}
+                       {:case "Ex Top 3 Winners" :ret (fmt-pct (:return-ex-top-3 os))
+                        :note (if (:outlier-dependent? os) "OUTLIER DEPENDENT" "Survives ex-top-3")}
+                       {:case "Ex Worst 1 Loser" :ret (fmt-pct (:return-ex-worst-1 os)) :note "Tail-loss sensitivity"}]})))

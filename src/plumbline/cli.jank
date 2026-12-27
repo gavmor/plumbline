@@ -11,6 +11,7 @@
             [plumbline.core.sample-data :as sample]
             [plumbline.core.scenarios :as sc]
             [plumbline.core.transport-sm :as sm]
+            [plumbline.core.validation :as val]
             [plumbline.core.venue :as venue]
             [plumbline.shell.cache :as cache]
             [plumbline.shell.cli-fmt :as fmt]
@@ -50,6 +51,8 @@
   (println "                        [--ablate-stops | --n-bar-ladder 1,2,3,5,10]")
   (println "                        [--mae-sweep 0.5,1,1.5,2,3] [--verify-stop-k 1.5]")
   (println "                        [--e-ratio-horizons 1,3,5,10,20] [--fragility-audit]")
+  (println "                        [--wfa-is N --wfa-oos N] [--wfa-anchored] [--plateau]")
+  (println "                        [--mc-trials N] [--mc-seed N] [--mc-max-dd PCT] [--regimes] [--outlier-stress]")
   (println "                        [--csv <path> | --jsonl <path> | --snapshot <path> | --data <path>]")
   (println "                        [--ccy EUR|USD|GBP] [--out results/out.edn] [--edn] [--include-curves]"))
 
@@ -832,6 +835,161 @@
                                (assoc acc :fragility-audit fragility-audit))))))]
     steps))
 
+(defn- parse-opt-num [raw]
+  (when (some? raw)
+    (let [d (m/parse-double-str (str/trim (str raw)))]
+      (if (some? d) d :invalid))))
+
+(defn- print-o8-summaries! [opts result-edn]
+  (when-let [{:keys [anchored? fold-count folds stitched-oos-return-pct stitched-max-dd-pct wfe warnings]}
+             (:walk-forward result-edn)]
+    (print-warnings! warnings false)
+    (println (str "\nWalk-Forward Analysis (" (if anchored? "Anchored" "Rolling") ", " fold-count " folds): "
+                  "WFE=" (fmt-opt-num "{:.2f}" wfe)
+                  " | Stitched OOS=" (format "{:+.2f}%" (double stitched-oos-return-pct))
+                  " | OOS MaxDD=-" (format "{:.2f}%" (double stitched-max-dd-pct))))
+    (println (fmt/format-table
+              ["FOLD" "IS BARS" "OOS BARS" "CHOSEN PARAMS" "IS RET" "OOS RET" "TRADES(IS/OOS)" "OOS DD"]
+              (map (fn [{:keys [fold is-bars oos-bars chosen-params is-return-pct oos-return-pct
+                                is-trades oos-trades oos-max-dd-pct]}]
+                     [(str (inc (long fold)))
+                      (str (long is-bars))
+                      (str (long oos-bars))
+                      (pr-str chosen-params)
+                      (format "{:+.2f}%" (double is-return-pct))
+                      (format "{:+.2f}%" (double oos-return-pct))
+                      (str (long is-trades) "/" (long oos-trades))
+                      (format "-{:.2f}%" (double oos-max-dd-pct))])
+                   folds))))
+  (when-let [{:keys [trials seed trade-count dd-median-pct dd-p95-pct dd-p99-pct
+                     risk-of-ruin-pct max-dd-limit-pct safe-f car-25 warnings]}
+             (:monte-carlo result-edn)]
+    (print-warnings! warnings false)
+    (println (str "\nMonte Carlo Resampling (" trials " trials, seed=" seed ", N=" trade-count " trades): "
+                  "DD p50/p95/p99=" (fmt-opt-num "{:.1f}%" dd-median-pct) "/"
+                  (fmt-opt-num "{:.1f}%" dd-p95-pct) "/" (fmt-opt-num "{:.1f}%" dd-p99-pct)
+                  " | Ruin(>" (format "{:.0f}%" (double max-dd-limit-pct)) ")="
+                  (fmt-opt-num "{:.1f}%" risk-of-ruin-pct)
+                  " | Safe-F=" (fmt-opt-num "{:.2f}" safe-f)
+                  " | CAR-25=" (fmt-opt-num "{:+.1f}%" car-25))))
+  (when-let [{:keys [median-to-peak-ratio grid-grade plateau-score recommended-cell cells warnings]}
+             (when (or (:plateau opts) (:runs result-edn)) (:plateau result-edn))]
+    (print-warnings! warnings false)
+    (println (str "\nParameter Plateau Stability: Median/Peak=" (fmt-opt-num "{:.2f}" median-to-peak-ratio)
+                  " (" (str/upper-case (name (or grid-grade :cliff))) ")"
+                  " | PlateauScore=" (fmt-opt-num "{:.2f}" plateau-score)
+                  " | Recommended=" (if recommended-cell (pr-str (:params recommended-cell)) "NONE")))
+    (println (fmt/format-table
+              ["PARAMS" "SCORE" "NBR MEAN" "STABILITY" "CLASS"]
+              (map (fn [{:keys [params score neighbor-mean neighbor-stability cell-class]}]
+                     [(pr-str params)
+                      (format "{:+.2f}%" (double score))
+                      (fmt-opt-num "{:+.2f}%" neighbor-mean)
+                      (format "{:.2f}" (double neighbor-stability))
+                      (str/upper-case (name cell-class))])
+                   (take 12 (sort-by #(- (double (:score %))) cells))))))
+  (when-let [{:keys [rolling-window time-in-market-pct long-bars bar-count yearly-curves rolling-regimes]}
+             (:regimes result-edn)]
+    (println (str "\nPeriod Regimes & State Exposure: Time-in-Market="
+                  (format "{:.1f}%" (double time-in-market-pct))
+                  " (" long-bars "/" bar-count " bars)"
+                  " | Rolling " rolling-window "-Trade Windows=" (count rolling-regimes)))
+    (when (seq yearly-curves)
+      (println (fmt/format-table
+                ["PERIOD" "BARS" "RETURN" "MAX DD"]
+                (map (fn [{:keys [period bars return-pct max-drawdown-pct]}]
+                       [period (str (long bars))
+                        (format "{:+.2f}%" (double return-pct))
+                        (format "-{:.2f}%" (double max-drawdown-pct))])
+                     yearly-curves)))))
+  (when (:outlier-stress opts)
+    (let [os (or (:outlier-sensitivity result-edn)
+                 (:outlier-sensitivity (first (:runs result-edn)))
+                 (let [k (:kpis (or (first (:runs result-edn)) result-edn))]
+                   {:return-full-pct (:total-return-pct k)
+                    :return-ex-top-1 (:return-ex-top-1 k)
+                    :return-ex-top-3 (:return-ex-top-3 k)
+                    :return-ex-worst-1 (:return-ex-worst-1 k)
+                    :top-1-share-pct (:top-1-share-pct k)
+                    :outlier-dependent? (:outlier-dependent? k)}))]
+      (println (str "\nOutlier-Removal Stress: Full=" (fmt-opt-num "{:+.2f}%" (:return-full-pct os))
+                    " | Ex-Top-1=" (fmt-opt-num "{:+.2f}%" (:return-ex-top-1 os))
+                    " | Ex-Top-3=" (fmt-opt-num "{:+.2f}%" (:return-ex-top-3 os))
+                    " | Ex-Worst-1=" (fmt-opt-num "{:+.2f}%" (:return-ex-worst-1 os))
+                    " | Top1-Share=" (fmt-opt-num "{:.1f}%" (:top-1-share-pct os))
+                    (when (:outlier-dependent? os) " [OUTLIER-DEPENDENT]"))))))
+
+(defn- expand-cli-plateau-spec
+  "If user passes --plateau on a single-parameter CLI strategy, synthesizes a small 3x3
+   neighborhood around fast/slow or z-band so plateau stability can be evaluated."
+  [spec]
+  (let [strat (get-in spec [:strategy :name])
+        pm    (or (get-in spec [:strategy :params]) {})]
+    (cond
+      (some vector? (vals pm)) spec
+      (contains? #{:sma-crossover :ema-crossover} strat)
+      (let [fw (long (or (:fast-win pm) 6))
+            sw (long (or (:slow-win pm) 18))
+            fs (vec (distinct (filter #(>= % 2) [(max 2 (- fw 2)) fw (+ fw 2)])))
+            ss (vec (distinct (filter #(> % (apply max fs)) [(max 5 (- sw 4)) sw (+ sw 4)])))]
+        (assoc-in spec [:strategy :params] (assoc pm :fast-win fs :slow-win ss)))
+      (= :vwap-reversion strat)
+      (let [zb (double (or (:z-band pm) 0.006))]
+        (assoc-in spec [:strategy :params]
+                  (assoc pm :z-band [(max 0.001 (* 0.5 zb)) zb (* 1.5 zb) (* 2.0 zb)])))
+      :else spec)))
+
+(defn- attach-o8-diagnostics
+  "Runs requested Wave 5 (O8) CLI validation analyzers against completed hypothesis result."
+  [opts spec provenance candles fx-rate-fn result-edn]
+  (let [base-run (or (first (:runs result-edn)) result-edn)
+        trades   (or (:trades base-run) [])
+        cap      (double (or (get-in spec [:execution :initial-capital]) 10000.0))
+        want-wfa (or (:wfa-is opts) (:wfa-oos opts) (:wfa-anchored opts))
+        want-mc  (or (:mc-trials opts) (:mc-seed opts) (:mc-max-dd opts))
+        steps
+        (cond-> (r/ok result-edn)
+          want-wfa
+          (r/rbind (fn [acc]
+                     (let [wfa-opts (cond-> {:anchored? (boolean (:wfa-anchored opts))}
+                                      (:wfa-is opts)  (assoc :is-bars  (parse-opt-num (:wfa-is opts)))
+                                      (:wfa-oos opts) (assoc :oos-bars (parse-opt-num (:wfa-oos opts))))]
+                       (r/rmap (val/run-walk-forward spec candles fx-rate-fn wfa-opts)
+                               #(assoc acc :walk-forward % :wfe (:wfe %))))))
+
+          want-mc
+          (r/rbind (fn [acc]
+                     (let [mc-opts (cond-> {}
+                                     (:mc-trials opts) (assoc :trials (parse-opt-num (:mc-trials opts)))
+                                     (:mc-seed opts)   (assoc :seed   (parse-opt-num (:mc-seed opts)))
+                                     (:mc-max-dd opts) (assoc :max-dd-limit-pct (parse-opt-num (:mc-max-dd opts))))]
+                       (r/rmap (val/run-monte-carlo trades cap mc-opts)
+                               #(assoc acc :monte-carlo % :safe-f (:safe-f %))))))
+
+          (:plateau opts)
+          (r/rbind (fn [acc]
+                     (if (:plateau acc)
+                       (r/ok acc)
+                       (let [grid-spec (expand-cli-plateau-spec spec)]
+                         (r/rmap (exp/run-hypothesis grid-spec provenance candles fx-rate-fn {:include-curves? false})
+                                 (fn [g-res]
+                                   (let [plat (or (:plateau g-res)
+                                                  (val/analyze-parameter-plateau (or (:runs g-res) [g-res])))]
+                                     (assoc acc
+                                            :plateau plat
+                                            :median-to-peak-ratio (:median-to-peak-ratio plat)
+                                            :plateau-score (:plateau-score plat)))))))))
+
+          (:regimes opts)
+          (r/rbind (fn [acc]
+                     (let [br  (or (first (:runs acc)) acc)
+                           reg (val/compute-period-regimes
+                                (assoc br
+                                       :equity-curve   (or (get-in br [:curves :equity]) (:equity-curve br) [])
+                                       :position-state (or (get-in br [:curves :position-state]) (:position-state br) [])))]
+                       (r/ok (assoc acc :regimes reg))))))]
+    steps))
+
 (defn- cmd-backtest [opts token cache-dir]
   (let [now-sec  (tx/now-epoch-sec)
         edn-out? (or (:edn opts) (= "edn" (:format opts)))]
@@ -880,11 +1038,14 @@
                                           (r/rbind
                                            (exp/run-hypothesis
                                             spec provenance candles fx-rate-fn
-                                            {:include-curves? (boolean (:include-curves opts))
+                                            {:include-curves? (boolean (or (:include-curves opts) (:regimes opts)))
                                              :run-at          (long now-sec)
                                              :run-id          (str (:hypothesis/id spec) "-" (long now-sec))})
                                            (fn [res-edn]
-                                             (attach-o7-diagnostics opts spec candles fx-rate-fn res-edn)))))))]
+                                             (r/rbind
+                                              (attach-o7-diagnostics opts spec candles fx-rate-fn res-edn)
+                                              (fn [res-o7]
+                                                (attach-o8-diagnostics opts spec provenance candles fx-rate-fn res-o7)))))))))]
         (r/reither
          print-error-and-exit!
          (fn [result-edn]
@@ -894,7 +1055,8 @@
              (println (pr-str result-edn))
              (do
                (print-backtest-summary! result-edn)
-               (print-o7-summaries! result-edn)))
+               (print-o7-summaries! result-edn)
+               (print-o8-summaries! opts result-edn)))
            (let [passed? (if (:runs result-edn)
                            (:any-passed? result-edn)
                            (get-in result-edn [:verdict :passed?]))]
@@ -923,7 +1085,9 @@
         :else         (exit! 1)))))
 
 (defn -main [& args]
-  (let [{:keys [cmd opts pos]} (fmt/parse-cli-args args #{:include-curves :fx-hedged :ablate-stops :fragility-audit :edn :gaps :help})
+  (let [{:keys [cmd opts pos]}
+        (fmt/parse-cli-args args #{:include-curves :fx-hedged :ablate-stops :fragility-audit
+                                   :wfa-anchored :plateau :regimes :outlier-stress :edn :gaps :help})
         token     (tx/getenv-str "SPARCERO_API_TOKEN")
         cache-dir (or (:cache-dir opts) "data/cache")]
     (cond

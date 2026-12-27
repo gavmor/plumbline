@@ -1,0 +1,164 @@
+(ns plumbline.core.validation-laws-test
+  "Executable property tests for Wave 5 (O8) Algebraic & Statistical Laws (#13-#18):
+   - Law #13: WFA Causal Prefix Invariance
+   - Law #14: WFA Stitching Conservation & Disjoint OOS Intervals
+   - Law #15: Monte Carlo Seed Determinism & Quantile Ordering
+   - Law #16: Safe-F Monotonicity vs Risk Tolerance & Zero-Trade Nil-Safety
+   - Law #17: Parameter-Plateau Scale Invariance, Flat-Surface = 1.0, Spike Rejection
+   - Law #18: Position-State 1:1 Length & Outlier Monotonicity"
+  (:include "cmath")
+  (:require [plumbline.core.backtest :as bt]
+            [plumbline.core.model :as m]
+            [plumbline.core.result :as r]
+            [plumbline.core.validation :as val]))
+
+(defn- approx= [a b eps]
+  (<= (cpp/fabs (- (double a) (double b))) (double eps)))
+
+(defn- check! [passed label]
+  (if passed
+    (do (println "ok  " label) true)
+    (do (println "FAIL" label) false)))
+
+(defn- gen-bars [n seed]
+  (loop [i 0, st seed, px 100.0, acc []]
+    (if (>= i n)
+      [acc st]
+      (let [[u1 s1] (val/next-rand st)
+            [u2 s2] (val/next-rand s1)
+            chg     (* 0.04 (- (* 2.0 u1) 0.96))
+            o       px
+            c       (max 10.0 (* px (+ 1.0 chg)))
+            span    (* (max o c) (+ 0.005 (* 0.015 u2)))
+            h       (+ (max o c) span)
+            l       (max 1.0 (- (min o c) span))]
+        (recur (inc i) s2 c
+               (conj acc {:t-sec (+ 1704067200.0 (* (double i) 86400.0 4.0))
+                          :o o :h h :l l :c c :v 10000.0 :currency :EUR :mic :XETR}))))))
+
+(defn- gen-rets [n seed]
+  (loop [i 0, st seed, acc []]
+    (if (>= i n)
+      [acc st]
+      (let [[u s1] (val/next-rand st)
+            ret    (- (* 0.14 u) 0.06)] ;; [-6%, +8%]
+        (recur (inc i) s1 (conj acc ret))))))
+
+(defn run-tests [check!]
+  (let [fx (fn [_ _ _] 1.0)]
+    ;; Law #13 & #14: WFA Causal Prefix Invariance + Stitching Conservation over 8 random series
+    (check!
+     "Law #13 & #14: WFA causal prefix invariance & stitching conservation (8 seeds)"
+     true
+     (boolean
+      (every?
+       true?
+       (for [seed [11 23 37 53 71 89 101 127]]
+         (let [[bars _] (gen-bars 95 seed)
+               cs1      (second (m/->candle-series bars {}))
+               bars-mut (vec (map-indexed
+                              (fn [i b]
+                                (if (>= i 55)
+                                  (assoc b :o 500.0 :h 520.0 :l 480.0 :c 510.0)
+                                  b))
+                              bars))
+               cs2      (second (m/->candle-series bars-mut {}))
+               spec     {:execution {:initial-capital 10000.0 :base-ccy :EUR
+                                     :fee-bps 5.0 :slippage-bps 2.0 :fill-timing :next-open}
+                         :strategy  {:name :sma-crossover
+                                     :params {:fast-win [3 5] :slow-win [9 13]}}}
+               opts     {:is-bars 35 :oos-bars 20 :anchored? false :objective :total-return-pct}
+               r1       (val/run-walk-forward spec cs1 fx opts)
+               r2       (val/run-walk-forward spec cs2 fx opts)
+               w1       (second r1)
+               w2       (second r2)
+               f0-1     (first (:folds w1))
+               f0-2     (first (:folds w2))]
+           (and (r/ok? r1) (r/ok? r2)
+                (:ok? (val/check-o8-wfa-laws w1))
+                (= (:chosen-params f0-1) (:chosen-params f0-2))
+                (approx= (:oos-return-pct f0-1) (:oos-return-pct f0-2) 1e-9)))))))
+
+    ;; Law #15: MC Determinism & Quantile Ordering across 8 random return streams
+    (check!
+     "Law #15: MC bit-exact determinism & 0<=p50<=p95<=p99<=100 (8 seeds)"
+     true
+     (boolean
+      (every?
+       true?
+       (for [seed [7 19 31 43 59 67 83 97]]
+         (let [[rets _] (gen-rets 20 seed)
+               opts     {:trials 60 :seed seed :max-dd-limit-pct 20.0 :prob-limit-pct 5.0}
+               r1       (val/run-monte-carlo rets 10000.0 opts)
+               r2       (val/run-monte-carlo rets 10000.0 opts)
+               mc       (second r1)]
+           (and (r/ok? r1)
+                (= mc (second r2))
+                (:ok? (val/check-o8-mc-laws mc))))))))
+
+    ;; Law #15b: All-winner stream has 0 drawdown and 0% ruin
+    (check!
+     "Law #15b: All-winner trades -> 0 DD, 0% ruin, Safe-F = 1.0"
+     true
+     (boolean
+      (let [r1 (val/run-monte-carlo [0.02 0.03 0.05 0.01 0.04] 10000.0
+                                    {:trials 80 :seed 42 :max-dd-limit-pct 10.0 :prob-limit-pct 5.0})
+            mc (second r1)]
+        (and (r/ok? r1)
+             (approx= 0.0 (:dd-p99-pct mc) 1e-9)
+             (approx= 0.0 (:risk-of-ruin-pct mc) 1e-9)
+             (approx= 1.0 (:safe-f mc) 1e-9)))))
+
+    ;; Law #16: Safe-F Monotonicity under looser DD tolerance & 0-trade nil-safety
+    (check!
+     "Law #16: Safe-F monotonic in max-dd tolerance & 0-trade nil-safe"
+     true
+     (boolean
+      (let [[rets _] (gen-rets 25 404)
+            tight    (second (val/run-monte-carlo rets 10000.0
+                                                  {:trials 120 :seed 42 :max-dd-limit-pct 10.0 :prob-limit-pct 5.0}))
+            loose    (second (val/run-monte-carlo rets 10000.0
+                                                  {:trials 120 :seed 42 :max-dd-limit-pct 30.0 :prob-limit-pct 5.0}))
+            zero-mc  (second (val/run-monte-carlo [] 10000.0 {:trials 50 :seed 42}))]
+        (and (<= (double (:safe-f tight)) (+ (double (:safe-f loose)) 1e-6))
+             (:ok? (val/check-o8-mc-laws tight))
+             (:ok? (val/check-o8-mc-laws loose))
+             (:ok? (val/check-o8-mc-laws zero-mc))))))
+
+    ;; Law #17: Plateau Scale Invariance, Flat-Surface = 1.0, Non-positive Rejection
+    (check!
+     "Law #17: Plateau scale invariance, flat=1.0, non-positive rejection"
+     true
+     (boolean
+      (let [base-runs (vec (for [f [4 6 8] sl [12 16 20]]
+                             {:params {:fast-win f :slow-win sl}
+                              :score  (double (+ (* 2 f) (/ sl 4.0)))}))
+            scaled    (mapv #(update % :score * 3.7) base-runs)
+            p1        (val/analyze-parameter-plateau base-runs)
+            p2        (val/analyze-parameter-plateau scaled)
+            flat      (val/analyze-parameter-plateau (mapv #(assoc % :score 12.5) base-runs))
+            all-neg   (val/analyze-parameter-plateau (mapv #(assoc % :score -3.0) base-runs))]
+        (and (approx= (:median-to-peak-ratio p1) (:median-to-peak-ratio p2) 1e-9)
+             (approx= (:plateau-score p1) (:plateau-score p2) 1e-9)
+             (= (:params (:recommended-cell p1)) (:params (:recommended-cell p2)))
+             (approx= 1.0 (:median-to-peak-ratio flat) 1e-9)
+             (approx= 1.0 (:plateau-score flat) 1e-9)
+             (approx= 0.0 (:median-to-peak-ratio all-neg) 1e-9)
+             (nil? (:recommended-cell all-neg))))))
+
+    ;; Law #18: State-Signal 1:1 Length & Outlier Monotonicity across 8 random series
+    (check!
+     "Law #18: Position-state length == bar count & outlier monotonicity (8 seeds)"
+     true
+     (boolean
+      (every?
+       true?
+       (for [seed [13 29 47 61 73 107 137 157]]
+         (let [[bars _] (gen-bars 70 seed)
+               cs       (second (m/->candle-series bars {}))
+               bt-r     (bt/run-backtest {:strategy :sma-crossover :fast-win 4 :slow-win 10
+                                          :initial-capital 10000.0 :base-ccy :EUR
+                                          :fee-bps 5.0 :slippage-bps 2.0}
+                                         cs fx)]
+           (and (r/ok? bt-r)
+                (:ok? (val/check-o8-state-and-outlier-laws (second bt-r)))))))))))

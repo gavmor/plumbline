@@ -3,11 +3,12 @@
   (:require [clojure.string :as str]
             [plumbline.core.backtest :as bt]
             [plumbline.core.model :as m]
-            [plumbline.core.result :as r]))
+            [plumbline.core.result :as r]
+            [plumbline.core.validation :as val]))
 
 ;; Pure declarative hypothesis runner: Cartesian parameter grid expansion,
 ;; falsification acceptance verdicts, monoidal :warnings propagation,
-;; and CLI flag -> hypothesis desugaring.
+;; Wave 5 (O8) plateau/WFA/Monte Carlo validation, and CLI flag desugaring.
 
 (defn expand-param-grid
   "Expands any vector-valued entry in `params-map` into a sequence of
@@ -23,32 +24,50 @@
             params-map)))
 
 (defn evaluate-acceptance
-  "Checks `kpis` (and optional `benchmark-kpis`) against `:acceptance` rules."
-  [{:keys [min-trades min-sharpe max-drawdown-pct beat-benchmark]}
-   kpis
-   benchmark-kpis]
-  (let [failed (cond-> []
-                 (and (some? min-trades) (< (:trade-count kpis) min-trades))
-                 (conj :min-trades)
+  "Checks `kpis` (and optional `benchmark-kpis` / `o8-extra`) against `:acceptance` rules."
+  ([acc-rules kpis benchmark-kpis]
+   (evaluate-acceptance acc-rules kpis benchmark-kpis nil))
+  ([{:keys [min-trades min-sharpe max-drawdown-pct beat-benchmark
+            min-wfe max-mc-dd-p95-pct max-risk-of-ruin-pct]}
+    kpis
+    benchmark-kpis
+    {:keys [wfe mc-res]}]
+   (let [failed (cond-> []
+                  (and (some? min-trades) (< (:trade-count kpis) min-trades))
+                  (conj :min-trades)
 
-                 (and (some? min-sharpe)
-                      (or (nil? (:sharpe kpis))
-                          (< (:sharpe kpis) min-sharpe)))
-                 (conj :min-sharpe)
+                  (and (some? min-sharpe)
+                       (or (nil? (:sharpe kpis))
+                           (< (:sharpe kpis) min-sharpe)))
+                  (conj :min-sharpe)
 
-                 (and (some? max-drawdown-pct)
-                      (> (:max-drawdown-pct kpis) max-drawdown-pct))
-                 (conj :max-drawdown-pct)
+                  (and (some? max-drawdown-pct)
+                       (> (:max-drawdown-pct kpis) max-drawdown-pct))
+                  (conj :max-drawdown-pct)
 
-                 (and beat-benchmark benchmark-kpis
-                      (<= (:total-return-pct kpis)
-                          (:total-return-pct benchmark-kpis)))
-                 (conj :beat-benchmark))]
-    (cond-> {:passed?       (empty? failed)
-             :failed-checks failed}
-      benchmark-kpis
-      (assoc :vs-benchmark {:strategy-ret-pct  (:total-return-pct kpis)
-                            :benchmark-ret-pct (:total-return-pct benchmark-kpis)}))))
+                  (and beat-benchmark benchmark-kpis
+                       (<= (:total-return-pct kpis)
+                           (:total-return-pct benchmark-kpis)))
+                  (conj :beat-benchmark)
+
+                  (and (some? min-wfe)
+                       (or (nil? wfe) (< (double wfe) (double min-wfe))))
+                  (conj :min-wfe)
+
+                  (and (some? max-mc-dd-p95-pct)
+                       (or (nil? (:dd-p95-pct mc-res))
+                           (> (double (:dd-p95-pct mc-res)) (double max-mc-dd-p95-pct))))
+                  (conj :max-mc-dd-p95-pct)
+
+                  (and (some? max-risk-of-ruin-pct)
+                       (or (nil? (:risk-of-ruin-pct mc-res))
+                           (> (double (:risk-of-ruin-pct mc-res)) (double max-risk-of-ruin-pct))))
+                  (conj :max-risk-of-ruin-pct))]
+     (cond-> {:passed?       (empty? failed)
+              :failed-checks failed}
+       benchmark-kpis
+       (assoc :vs-benchmark {:strategy-ret-pct  (:total-return-pct kpis)
+                             :benchmark-ret-pct (:total-return-pct benchmark-kpis)})))))
 
 (defn cli-flags->hypothesis
   "Desugars quick CLI flags (including Wave 3 O6 risk flags) into the exact same
@@ -135,8 +154,9 @@
 
 (defn run-hypothesis
   "Purely executes a single-run or grid-sweep hypothesis against a validated
-   `:plumbline/candle-series` and `fx-rate-fn`. Returns [:ok result-map] or [:err ...]."
-  [{:keys [hypothesis/id execution strategy acceptance] :as spec}
+   `:plumbline/candle-series` and `fx-rate-fn`. Attaches Wave 5 (O8) `:plateau`
+   on multi-run sweeps, plus optional `:walk-forward` / `:monte-carlo` results."
+  [{:keys [hypothesis/id execution strategy acceptance walk-forward monte-carlo] :as spec}
    provenance candle-series fx-rate-fn {:keys [include-curves? run-at run-id]}]
   (let [param-grid (expand-param-grid (or (:params strategy) {}))
         bench-key  (:beat-benchmark acceptance)
@@ -153,35 +173,60 @@
                                              (select-keys strategy [:buy :sell])
                                              p)]
                         (r/rmap (bt/run-backtest bt-params candle-series fx-rate-fn)
-                                (fn [{:keys [kpis exit-attribution excursion-summary risk-audit risk
-                                             equity-curve drawdown-curve trades warnings]}]
-                                  (cond-> {:run/id            run-id
-                                           :run/at            run-at
-                                           :hypothesis        (assoc-in spec [:strategy :params] p)
-                                           :provenance        provenance
-                                           :verdict           (evaluate-acceptance (or acceptance {}) kpis bench-kpis)
-                                           :kpis              kpis
-                                           :exit-attribution  exit-attribution
-                                           :excursion-summary excursion-summary
-                                           :risk-audit        risk-audit
-                                           :risk              risk
-                                           :trades            trades
-                                           :warnings          (vec (or warnings []))}
-                                    (or include-curves? (not sweep?))
-                                    (assoc :curves {:equity   equity-curve
-                                                    :drawdown drawdown-curve}))))))
+                                (fn [{:keys [kpis exit-attribution excursion-summary outlier-sensitivity
+                                             risk-audit risk equity-curve drawdown-curve
+                                             position-state yearly-curves trades warnings]}]
+                                  (let [mc-r   (when monte-carlo
+                                                 (val/run-monte-carlo trades (:initial-capital execution) monte-carlo))
+                                        mc-val (when (and mc-r (r/ok? mc-r)) (second mc-r))]
+                                    (cond-> {:run/id              run-id
+                                             :run/at              run-at
+                                             :hypothesis          (assoc-in spec [:strategy :params] p)
+                                             :provenance          provenance
+                                             :verdict             (evaluate-acceptance (or acceptance {}) kpis bench-kpis
+                                                                                       {:mc-res mc-val})
+                                             :kpis                kpis
+                                             :exit-attribution    exit-attribution
+                                             :excursion-summary   excursion-summary
+                                             :outlier-sensitivity outlier-sensitivity
+                                             :yearly-curves       yearly-curves
+                                             :risk-audit          risk-audit
+                                             :risk                risk
+                                             :trades              trades
+                                             :warnings            (vec (or warnings []))}
+                                      mc-val
+                                      (assoc :monte-carlo mc-val :safe-f (:safe-f mc-val))
+                                      (or include-curves? (not sweep?))
+                                      (assoc :curves {:equity         equity-curve
+                                                      :drawdown       drawdown-curve
+                                                      :position-state position-state})))))))
                     param-grid)]
     (if-let [first-err (first (remove r/ok? runs))]
       first-err
-      (let [results (mapv second runs)]
-        (r/ok (if sweep?
-                {:schema/version 1
-                 :hypothesis/id  id
-                 :sweep-count    (count results)
-                 :any-passed?    (boolean (some #(get-in % [:verdict :passed?]) results))
-                 :warnings       (vec (or (:warnings (first results)) []))
-                 :runs           results}
-                (assoc (first results) :schema/version 1)))))))
+      (let [results (mapv second runs)
+            wfa-r   (when walk-forward
+                      (val/run-walk-forward spec candle-series fx-rate-fn walk-forward))
+            wfa-val (when (and wfa-r (r/ok? wfa-r)) (second wfa-r))]
+        (if (and wfa-r (r/err? wfa-r))
+          wfa-r
+          (r/ok (if sweep?
+                  (let [plat (val/analyze-parameter-plateau results)]
+                    (cond-> {:schema/version       1
+                             :hypothesis/id        id
+                             :sweep-count          (count results)
+                             :any-passed?          (boolean (some #(get-in % [:verdict :passed?]) results))
+                             :plateau              plat
+                             :median-to-peak-ratio (:median-to-peak-ratio plat)
+                             :plateau-score        (:plateau-score plat)
+                             :warnings             (r/merge-warnings
+                                                    (vec (or (:warnings (first results)) []))
+                                                    (:warnings plat))
+                             :runs                 results}
+                      wfa-val
+                      (assoc :walk-forward wfa-val :wfe (:wfe wfa-val))))
+                  (cond-> (assoc (first results) :schema/version 1)
+                    wfa-val
+                    (assoc :walk-forward wfa-val :wfe (:wfe wfa-val))))))))))
 
 ;; ---------- Wave 3 (O6) Pure HOF Analyzers (E13 & E14) ----------
 

@@ -19,7 +19,8 @@
             [plumbline.core.wave1-scenarios :as wave1]
             [plumbline.core.wave2-scenarios :as wave2]
             [plumbline.core.wave3-scenarios :as wave3]
-            [plumbline.core.wave4-scenarios :as wave4]))
+            [plumbline.core.wave4-scenarios :as wave4]
+            [plumbline.core.wave5-scenarios :as wave5]))
 
 ;; ---------- Shared Environment ----------
 
@@ -251,6 +252,12 @@
 
     :exp/set-acceptance
     [:valid (assoc-in state [:spec :acceptance] (:acceptance cmd))]
+
+    :exp/set-walk-forward
+    [:valid (assoc-in state [:spec :walk-forward] (:walk-forward cmd))]
+
+    :exp/set-monte-carlo
+    [:valid (assoc-in state [:spec :monte-carlo] (:monte-carlo cmd))]
 
     :exp/set-fx-fn
     [:valid (assoc state :fx-rate-fn (:fx-rate-fn cmd))]
@@ -932,8 +939,11 @@
 (def wave4-catalog
   (wave4/build-catalog {:experiment experiment-init}))
 
+(def wave5-catalog
+  (wave5/build-catalog {:experiment experiment-init}))
+
 (def catalog
-  (vec (concat core-catalog pod-catalog wave1-catalog wave2-catalog wave3-catalog wave4-catalog)))
+  (vec (concat core-catalog pod-catalog wave1-catalog wave2-catalog wave3-catalog wave4-catalog wave5-catalog)))
 
 ;; ---------- Runners ----------
 

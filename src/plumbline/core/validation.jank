@@ -1,0 +1,799 @@
+(ns plumbline.core.validation
+  "Wave 5 (O8) pure Quantitative Validation Suite (zero FFI, zero I/O):
+   - Gap #14: Rolling & Anchored Walk-Forward Analysis (IS -> OOS) + WFE (Pardo Ep. 060)
+   - Gap #15: Parameter-Plateau Stability & 50th-Percentile-to-Peak Ratio (Ehlers / Alvarez Ep. 003)
+   - Gap #16: Seeded Monte Carlo Resampling, Risk of Ruin, Safe-F & CAR-25 (Davey / Bandy Ep. 061)
+   - Gap #17: Rolling N-Trade Regimes, State-Signal Bar Stats & Period Reset Curves (Bandy / Nesnidal)
+   - Gap #18: Outlier-Removal Stress Integration (LYoP E111)
+   - Executable algebraic law checkers (Laws #13-#18) & 1-slot pure memo caches."
+  (:include "cmath")
+  (:require [clojure.string :as str]
+            [plumbline.core.backtest :as bt]
+            [plumbline.core.model :as m]
+            [plumbline.core.result :as r]))
+
+;; ---------- Pure Deterministic PRNG (64-bit signed-safe 32-bit LCG) ----------
+
+(defn- prng-init [seed]
+  (let [s (mod (long (or seed 42)) 4294967296)]
+    (if (neg? s) (+ s 4294967296) s)))
+
+(defn next-rand
+  "Pure PRNG transition: state -> [u in [0.0, 1.0), next-state].
+   Max intermediate 1664525 * 2^32 < 7.2e15 << INT64_MAX (zero overflow)."
+  [state]
+  (let [s' (mod (+ (* 1664525 (long state)) 1013904223) 4294967296)]
+    [(/ (double s') 4294967296.0) s']))
+
+(defn- next-rand-int [state bound]
+  (let [[u s'] (next-rand state)
+        idx    (long (cpp/floor (* u (double bound))))]
+    [(min (dec (long bound)) (max 0 idx)) s']))
+
+;; ---------- Applicative Boundary Validation (r/validate-all) ----------
+
+(defn validate-wfa-opts
+  "Applicative validation for Walk-Forward options; accumulates all errors in one pass."
+  [{:keys [is-bars oos-bars objective min-is-trades] :as opts} n-bars]
+  (let [ib     (or is-bars 40)
+        ob     (or oos-bars 15)
+        obj    (or objective :sharpe)
+        min-tr (or min-is-trades 1)
+        checks
+        [(fn [_]
+           (if (and (number? ib) (>= (long ib) 5))
+             (r/ok true)
+             (r/err :wfa/invalid-is-bars :is-bars "is-bars must be an integer >= 5")))
+         (fn [_]
+           (if (and (number? ob) (>= (long ob) 2))
+             (r/ok true)
+             (r/err :wfa/invalid-oos-bars :oos-bars "oos-bars must be an integer >= 2")))
+         (fn [_]
+           (if (contains? #{:sharpe :mar :avg-r :profit-factor :total-return-pct} obj)
+             (r/ok true)
+             (r/err :wfa/invalid-objective :objective
+                    "objective must be :sharpe, :mar, :avg-r, :profit-factor, or :total-return-pct")))
+         (fn [_]
+           (if (and (number? min-tr) (>= (long min-tr) 0))
+             (r/ok true)
+             (r/err :wfa/invalid-min-trades :min-is-trades "min-is-trades must be >= 0")))
+         (fn [_]
+           (if (and (number? ib) (number? ob)
+                    (>= (long n-bars) (+ (long ib) (long ob))))
+             (r/ok true)
+             (r/err :wfa/insufficient-bars :candles
+                    (format "Need at least {} bars (is-bars + oos-bars); got {}"
+                            (+ (long (or ib 0)) (long (or ob 0))) (long n-bars)))))]]
+    (r/rmap (r/validate-all (map #(% opts)) checks)
+            (fn [_]
+              (assoc opts
+                     :is-bars       (long ib)
+                     :oos-bars      (long ob)
+                     :anchored?     (boolean (:anchored? opts))
+                     :objective     obj
+                     :min-is-trades (long min-tr))))))
+
+(defn validate-mc-opts
+  "Applicative validation for Monte Carlo & Safe-F options; accumulates all errors in one pass."
+  [{:keys [trials seed mode max-dd-limit-pct prob-limit-pct horizon-trades horizon-years] :as opts}]
+  (let [n-tr  (or trials 500)
+        sd    (if (some? seed) seed 42)
+        md    (or mode :with-replacement)
+        ddlim (or max-dd-limit-pct 20.0)
+        plim  (or prob-limit-pct 5.0)
+        hyrs  (or horizon-years 1.0)
+        checks
+        [(fn [_]
+           (if (and (number? n-tr) (<= 10 (long n-tr) 20000))
+             (r/ok true)
+             (r/err :mc/invalid-trials :trials "trials must be between 10 and 20000")))
+         (fn [_]
+           (if (number? sd)
+             (r/ok true)
+             (r/err :mc/invalid-seed :seed "seed must be an integer")))
+         (fn [_]
+           (if (contains? #{:with-replacement :without-replacement} md)
+             (r/ok true)
+             (r/err :mc/invalid-mode :mode "mode must be :with-replacement or :without-replacement")))
+         (fn [_]
+           (if (and (number? ddlim) (< 0.0 (double ddlim) 100.0))
+             (r/ok true)
+             (r/err :mc/invalid-max-dd :max-dd-limit-pct "max-dd-limit-pct must be in (0, 100)")))
+         (fn [_]
+           (if (and (number? plim) (< 0.0 (double plim) 100.0))
+             (r/ok true)
+             (r/err :mc/invalid-prob-limit :prob-limit-pct "prob-limit-pct must be in (0, 100)")))
+         (fn [_]
+           (if (and (number? hyrs) (pos? (double hyrs)))
+             (r/ok true)
+             (r/err :mc/invalid-horizon-years :horizon-years "horizon-years must be > 0")))
+         (fn [_]
+           (if (or (nil? horizon-trades) (and (number? horizon-trades) (pos? (long horizon-trades))))
+             (r/ok true)
+             (r/err :mc/invalid-horizon-trades :horizon-trades "horizon-trades must be nil or > 0")))]]
+    (r/rmap (r/validate-all (map #(% opts)) checks)
+            (fn [_]
+              {:trials           (long n-tr)
+               :seed             (long sd)
+               :mode             md
+               :max-dd-limit-pct (double ddlim)
+               :prob-limit-pct   (double plim)
+               :horizon-trades   (when (some? horizon-trades) (long horizon-trades))
+               :horizon-years    (double hyrs)}))))
+
+;; ---------- Gap #15: Parameter-Plateau Stability & Median-to-Peak Ratio ----------
+
+(defn- clamp01 [x]
+  (max 0.0 (min 1.0 (double x))))
+
+(defn- extract-score [run score-key]
+  (let [v (cond
+            (contains? run :score) (get run :score)
+            (map? (:kpis run))     (get-in run [:kpis score-key])
+            :else                  (get run score-key))]
+    (if (and (some? v) (m/finite-num? v)) (double v) 0.0)))
+
+(defn- extract-params [run]
+  (or (:params run)
+      (get-in run [:hypothesis :strategy :params])
+      {}))
+
+(defn- infer-swept-axes
+  "Finds ordered parameter axes with > 1 distinct value across `runs`, preserving
+   sorted numeric/lexicographic axis order so lattice adjacency (L1=1) is well-defined."
+  [runs]
+  (let [pmaps    (mapv extract-params runs)
+        all-keys (vec (sort (reduce into #{} (map keys pmaps))))]
+    (->> all-keys
+         (keep (fn [k]
+                 (let [vs (vec (distinct (keep #(get % k) pmaps)))]
+                   (when (> (count vs) 1)
+                     {:key  k
+                      :vals (if (every? number? vs)
+                              (vec (sort vs))
+                              (vec (sort-by str vs)))}))))
+         vec)))
+
+(defn- lattice-coord [axes pmap]
+  (mapv (fn [{:keys [key vals]}]
+          (let [v (get pmap key)]
+            (or (first (keep-indexed (fn [idx x] (when (= x v) idx)) vals)) 0)))
+        axes))
+
+(defn- l1-neighbors [coord axes]
+  (let [nd (count axes)]
+    (vec (for [dim (range nd)
+               delta [-1 1]
+               :let [c' (+ (long (nth coord dim)) delta)
+                     lim (count (:vals (nth axes dim)))]
+               :when (and (>= c' 0) (< c' lim))]
+           (assoc coord dim c')))))
+
+(defn analyze-parameter-plateau
+  "Pure Ehlers & Alvarez parameter-plateau analyzer (Gap #15):
+   Accepts `runs` (each with `:params` or `[:hypothesis :strategy :params]` and `:kpis` or `:score`)
+   and optional `{:score-key :total-return-pct}`.
+   Returns:
+     {:score-key :axes :median-to-peak-ratio :grid-grade :plateau-score
+      :peak-cell :recommended-cell :cells :sorted-scores :warnings}."
+  ([runs] (analyze-parameter-plateau runs {}))
+  ([runs {:keys [score-key] :or {score-key :total-return-pct}}]
+   (if (empty? runs)
+     {:score-key            score-key
+      :axes                 []
+      :median-to-peak-ratio 0.0
+      :grid-grade           :cliff
+      :plateau-score        0.0
+      :peak-cell            nil
+      :recommended-cell     nil
+      :cells                []
+      :sorted-scores        []
+      :warnings             [(r/warn :plateau-empty "Parameter plateau received 0 runs.")]}
+     (let [axes       (infer-swept-axes runs)
+           raw-cells  (vec (map-indexed
+                            (fn [idx run]
+                              (let [pm (extract-params run)
+                                    sc (extract-score run score-key)
+                                    co (if (seq axes) (lattice-coord axes pm) [idx])]
+                                {:idx    idx
+                                 :params pm
+                                 :coord  co
+                                 :score  sc}))
+                            runs))
+           by-coord   (into {} (map (fn [c] [(:coord c) (:score c)]) raw-cells))
+           scores     (mapv :score raw-cells)
+           med        (double (or (bt/percentile scores 0.50) 0.0))
+           peak       (double (apply max scores))
+           m2p        (if (<= peak 0.0) 0.0 (clamp01 (/ med peak)))
+           grid-grade (cond
+                        (>= m2p 0.50) :plateau
+                        (>= m2p 0.25) :fragile
+                        :else         :cliff)
+           cells      (mapv
+                       (fn [{:keys [idx params coord score]}]
+                         (let [n-coords (if (seq axes)
+                                          (l1-neighbors coord axes)
+                                          (vec (keep (fn [d]
+                                                       (let [j (+ idx d)]
+                                                         (when (and (>= j 0) (< j (count raw-cells)))
+                                                           [j])))
+                                                     [-1 1])))
+                               n-scores (vec (keep #(get by-coord %) n-coords))
+                               n-cnt    (count n-scores)
+                               n-mean   (when (pos? n-cnt)
+                                          (/ (reduce + 0.0 n-scores) (double n-cnt)))
+                               n-min    (when (pos? n-cnt)
+                                          (double (apply min n-scores)))
+                               stab     (cond
+                                          (<= score 0.0) 0.0
+                                          (zero? n-cnt)  1.0
+                                          :else          (clamp01 (/ n-mean score)))
+                               cls      (cond
+                                          (and (pos? score)
+                                               (>= stab 0.65)
+                                               (or (nil? n-min) (pos? n-min)))
+                                          :plateau
+
+                                          (and (pos? score) (>= stab 0.35))
+                                          :fragile
+
+                                          :else
+                                          :cliff)]
+                           {:idx                idx
+                            :params             params
+                            :coord              coord
+                            :score              score
+                            :neighbor-count     n-cnt
+                            :neighbor-mean      n-mean
+                            :neighbor-min       n-min
+                            :neighbor-stability stab
+                            :cell-class         cls
+                            :composite-score    (* score stab)}))
+                       raw-cells)
+           peak-cell  (reduce (fn [best c]
+                                (if (> (:score c) (:score best)) c best))
+                              (first cells)
+                              (rest cells))
+           qualifying (filterv (fn [c] (and (pos? (:score c)) (not= :cliff (:cell-class c)))) cells)
+           rec-cell   (when (seq qualifying)
+                        (reduce (fn [best c]
+                                  (let [cb (:composite-score best)
+                                        cc (:composite-score c)]
+                                    (cond
+                                      (> cc (+ cb 1e-12)) c
+                                      (< cc (- cb 1e-12)) best
+                                      (> (:neighbor-stability c) (:neighbor-stability best)) c
+                                      :else best)))
+                                (first qualifying)
+                                (rest qualifying)))
+           pscore     (double (or (:neighbor-stability rec-cell) 0.0))
+           warnings   (cond-> []
+                        (= :cliff grid-grade)
+                        (conj (r/warn :plateau-cliff-risk
+                                      (format "PLATEAU: median/peak {:.2f} (<0.25) — grid looks overfit/brittle." m2p)
+                                      {:median-to-peak-ratio m2p}))
+                        (nil? rec-cell)
+                        (conj (r/warn :plateau-no-stable-cell
+                                      "PLATEAU: no positive non-cliff parameter cell found.")))]
+       {:score-key            score-key
+        :axes                 axes
+        :median-score         med
+        :peak-score           peak
+        :median-to-peak-ratio m2p
+        :grid-grade           grid-grade
+        :plateau-score        pscore
+        :peak-cell            peak-cell
+        :recommended-cell     rec-cell
+        :cells                cells
+        :sorted-scores        (vec (sort > scores))
+        :warnings             warnings}))))
+
+;; ---------- Gap #14: Rolling & Anchored Walk-Forward Analysis (Pardo Ep. 060) ----------
+
+(defn- objective-score [kpis obj-kw]
+  (let [v (get kpis obj-kw)]
+    (if (and (some? v) (m/finite-num? v)) (double v) -1.0e18)))
+
+(defn- max-warmup-bars [execution param-grid]
+  (let [atr-w (long (or (get-in execution [:risk :atr-win]) 14))
+        grid-w (reduce (fn [acc p]
+                         (max acc
+                              (long (or (:slow-win p) 0))
+                              (long (or (:fast-win p) 0))))
+                       0
+                       param-grid)]
+    (max atr-w grid-w 0)))
+
+(defn- sub-series
+  "Builds a validated `:plumbline/candle-series` slice `[start, end)` from `candles`."
+  [candles start end]
+  (m/->candle-series (subvec candles start end) {}))
+
+(defn run-walk-forward
+  "Pure Pardo Walk-Forward Analysis HOF over `backtest-fn` (default `bt/run-backtest`).
+   - Optimizes `param-grid` strictly on each IS slice (zero OOS leakage — Law #13).
+   - Evaluates the chosen params on the adjacent OOS slice with causal `:trade-gate-idx`
+     indicator warmup so zero OOS bars are dropped and zero pre-OOS trades occur.
+   - Chains OOS fold equity curves multiplicatively (Law #14) and computes bar-normalized `:wfe`.
+   Returns [:ok {:anchored? :is-bars :oos-bars :objective :fold-count :folds
+                 :stitched-oos-curve :stitched-oos-return-pct :stitched-max-dd-pct
+                 :mean-is-bar-ret :mean-oos-bar-ret :wfe :warnings}] or [:err ...]."
+  ([spec candle-series fx-rate-fn wfa-opts]
+   (run-walk-forward bt/run-backtest spec candle-series fx-rate-fn wfa-opts))
+  ([backtest-fn {:keys [execution strategy] :as _spec} candle-series fx-rate-fn wfa-opts]
+   (if-not (m/candle-series? candle-series)
+     (r/err :invalid-candle-series :candles "Walk-Forward requires a validated :plumbline/candle-series")
+     (let [candles (m/series-candles candle-series)
+           n       (count candles)]
+       (r/rbind
+        (validate-wfa-opts (or wfa-opts {}) n)
+        (fn [{:keys [is-bars oos-bars anchored? objective min-is-trades]}]
+          (let [p-raw     (or (:params strategy) {})
+                p-grid    (if (empty? p-raw)
+                            [{}]
+                            (reduce (fn [acc [k v]]
+                                      (let [vs (if (and (vector? v) (not (contains? #{:buy :sell} k))) v [v])]
+                                        (vec (for [mp acc, x vs] (assoc mp k x)))))
+                                    [{}]
+                                    p-raw))
+                warmup    (long (or (:warmup-bars wfa-opts) (max-warmup-bars execution p-grid)))
+                cap       (double (or (:initial-capital execution) 10000.0))
+                base-exec (merge (or execution {})
+                                 {:strategy (or (:name strategy) (:strategy execution) :sma-crossover)}
+                                 (select-keys strategy [:buy :sell]))
+                fold-bounds
+                (loop [k 0, acc []]
+                  (let [is-start  (if anchored? 0 (* k oos-bars))
+                        is-end    (+ is-bars (* k oos-bars))
+                        oos-start is-end
+                        oos-end   (+ oos-start oos-bars)]
+                    (if (<= oos-end n)
+                      (recur (inc k) (conj acc {:fold      k
+                                                :is-start  is-start
+                                                :is-end    is-end
+                                                :oos-start oos-start
+                                                :oos-end   oos-end}))
+                      acc)))
+                fold-results
+                (reduce
+                 (fn [acc {:keys [fold is-start is-end oos-start oos-end]}]
+                   (if (r/err? acc)
+                     acc
+                     (let [is-cs-r  (sub-series candles is-start is-end)
+                           sl-start (max 0 (- oos-start warmup))
+                           gate-idx (- oos-start sl-start)
+                           oos-cs-r (sub-series candles sl-start oos-end)]
+                       (if (or (r/err? is-cs-r) (r/err? oos-cs-r))
+                         (r/err :wfa/slice-failed :candles "Failed to construct WFA candle slice")
+                         (let [is-cs  (second is-cs-r)
+                               oos-cs (second oos-cs-r)
+                               is-evals
+                               (mapv (fn [p]
+                                       (let [res (backtest-fn (merge base-exec p {:trade-gate-idx 0}) is-cs fx-rate-fn)]
+                                         (when (r/ok? res)
+                                           (let [kpis (:kpis (second res))]
+                                             {:params   p
+                                              :kpis     kpis
+                                              :score    (objective-score kpis objective)
+                                              :trades   (long (or (:trade-count kpis) 0))
+                                              :ret-pct  (double (or (:total-return-pct kpis) 0.0))}))))
+                                     p-grid)
+                               valid-is (vec (remove nil? is-evals))]
+                           (if (empty? valid-is)
+                             (r/err :wfa/is-eval-failed :strategy "All IS parameter candidates failed")
+                             (let [meets-min (filterv #(>= (:trades %) min-is-trades) valid-is)
+                                   pool      (if (seq meets-min) meets-min valid-is)
+                                   best-is   (reduce (fn [b c] (if (> (:score c) (:score b)) c b))
+                                                     (first pool)
+                                                     (rest pool))
+                                   oos-r     (backtest-fn (merge base-exec (:params best-is) {:trade-gate-idx gate-idx})
+                                                          oos-cs fx-rate-fn)]
+                               (if (r/err? oos-r)
+                                 oos-r
+                                 (let [oos-res  (second oos-r)
+                                       oos-kpis (:kpis oos-res)
+                                       oos-eq   (vec (:equity-curve oos-res))
+                                       oos-ret  (double (or (:total-return-pct oos-kpis) 0.0))
+                                       is-len   (- is-end is-start)
+                                       oos-len  (- oos-end oos-start)]
+                                   (r/ok (conj (second acc)
+                                               {:fold            fold
+                                                :is-start        is-start
+                                                :is-end          is-end
+                                                :oos-start       oos-start
+                                                :oos-end         oos-end
+                                                :is-bars         is-len
+                                                :oos-bars        oos-len
+                                                :chosen-params   (:params best-is)
+                                                :is-score        (:score best-is)
+                                                :is-return-pct   (:ret-pct best-is)
+                                                :is-trades       (:trades best-is)
+                                                :oos-return-pct  oos-ret
+                                                :oos-trades      (long (or (:trade-count oos-kpis) 0))
+                                                :oos-max-dd-pct  (double (or (:max-drawdown-pct oos-kpis) 0.0))
+                                                :oos-equity      oos-eq
+                                                :is-bar-ret      (/ (/ (:ret-pct best-is) 100.0) (double is-len))
+                                                :oos-bar-ret     (/ (/ oos-ret 100.0) (double oos-len))})))))))))))
+                 (r/ok [])
+                 fold-bounds)]
+            (r/rmap
+             fold-results
+             (fn [folds]
+               (let [n-folds (count folds)
+                     ;; Multiplicatively stitch OOS equity curves (Law #14)
+                     {:keys [curve mult]}
+                     (reduce (fn [{:keys [curve mult]} {:keys [oos-equity oos-return-pct]}]
+                               (let [scaled (mapv (fn [{:keys [t-sec v]}]
+                                                    {:t-sec t-sec :v (* (double mult) (double v))})
+                                                  oos-equity)
+                                     next-m (* (double mult) (+ 1.0 (/ (double oos-return-pct) 100.0)))]
+                                 {:curve (into curve scaled)
+                                  :mult  next-m}))
+                             {:curve [] :mult 1.0}
+                             folds)
+                     stitched-ret (* 100.0 (- (double mult) 1.0))
+                     stitched-dd  (first
+                                   (reduce (fn [[mdd pk] {:keys [v]}]
+                                             (let [v'  (double v)
+                                                   pk' (max (double pk) v')
+                                                   dd  (if (pos? pk') (* 100.0 (/ (- pk' v') pk')) 0.0)]
+                                               [(max (double mdd) dd) pk']))
+                                           [0.0 cap]
+                                           curve))
+                     mean-is-br   (when (pos? n-folds)
+                                    (/ (reduce + 0.0 (map :is-bar-ret folds)) (double n-folds)))
+                     mean-oos-br  (when (pos? n-folds)
+                                    (/ (reduce + 0.0 (map :oos-bar-ret folds)) (double n-folds)))
+                     wfe          (when (and mean-is-br (pos? mean-is-br) mean-oos-br)
+                                    (let [w (/ mean-oos-br mean-is-br)]
+                                      (when (m/finite-num? w) w)))
+                     low-n-folds  (count (filter #(or (< (:is-trades %) min-is-trades)
+                                                      (< (:oos-trades %) 5))
+                                                 folds))
+                     warnings     (cond-> []
+                                    (and mean-is-br (<= mean-is-br 0.0))
+                                    (conj (r/warn :wfe-nonpositive-is
+                                                  "WFA: mean in-sample return <= 0; WFE is undefined (nil)."))
+                                    (< n-folds 3)
+                                    (conj (r/warn :wfe-low-folds
+                                                  (format "WFA: only {} fold(s) (<3 recommended for OOS confidence)." n-folds)
+                                                  {:fold-count n-folds}))
+                                    (pos? low-n-folds)
+                                    (conj (r/warn :wfe-low-n-window
+                                                  (format "WFA: {}/{} fold(s) had sparse trade counts." low-n-folds n-folds)
+                                                  {:low-n-folds low-n-folds})))]
+                 {:anchored?              anchored?
+                  :is-bars                is-bars
+                  :oos-bars               oos-bars
+                  :objective              objective
+                  :fold-count             n-folds
+                  :folds                  (mapv #(dissoc % :oos-equity) folds)
+                  :stitched-oos-curve     curve
+                  :stitched-oos-return-pct stitched-ret
+                  :stitched-max-dd-pct    stitched-dd
+                  :mean-is-bar-ret        mean-is-br
+                  :mean-oos-bar-ret       mean-oos-br
+                  :wfe                    wfe
+                  :warnings               warnings}))))))))))
+
+;; ---------- Gap #16: Seeded Monte Carlo, Risk of Ruin, Safe-F & CAR-25 ----------
+
+(defn- extract-trade-returns
+  "Extracts per-trade fractional returns from closed trades (pnl / entry-notional or pnl / capital)."
+  [trades initial-capital]
+  (let [cap    (max 1.0 (double (or initial-capital 10000.0)))
+        closed (filter #(some? (:pnl %)) trades)]
+    (mapv (fn [{:keys [pnl entry-price qty fx]}]
+            (let [cost (when (and entry-price qty (pos? (double entry-price)) (pos? (double qty)))
+                         (* (double entry-price) (double qty) (double (or fx 1.0))))
+                  den  (if (and cost (pos? cost)) cost cap)]
+              (/ (double pnl) den)))
+          closed)))
+
+(defn- build-draw-matrix
+  "Generates `trials` paths of length `k` as index vectors into `[0..n-1]` using pure PRNG."
+  [n k trials mode seed]
+  (let [base-idxs (vec (range n))]
+    (loop [t 0, st (prng-init seed), paths []]
+      (if (>= t trials)
+        paths
+        (if (= :without-replacement mode)
+          ;; Pure Fisher-Yates shuffle over indices
+          (let [[shuf st']
+                (loop [i (dec n), v base-idxs, s st]
+                  (if (<= i 0)
+                    [v s]
+                    (let [[j s'] (next-rand-int s (inc i))
+                          vi     (nth v i)
+                          vj     (nth v j)]
+                      (recur (dec i) (assoc v i vj j vi) s'))))]
+            (recur (inc t) st' (conj paths (subvec shuf 0 (min k n)))))
+          ;; :with-replacement bootstrap
+          (let [[row st']
+                (loop [i 0, r [], s st]
+                  (if (>= i k)
+                    [r s]
+                    (let [[j s'] (next-rand-int s n)]
+                      (recur (inc i) (conj r j) s'))))]
+            (recur (inc t) st' (conj paths row))))))))
+
+(defn- eval-mc-paths
+  "Evaluates `draw-matrix` at position fraction `f` in [0, 1].
+   Returns {:max-dds [...] :terminals [...] :ruin-pct double}."
+  [trade-rets draw-matrix f max-dd-limit-pct]
+  (let [ff     (double f)
+        lim    (double max-dd-limit-pct)
+        n-tr   (count draw-matrix)
+        {:keys [dds terms ruined]}
+        (reduce
+         (fn [{:keys [dds terms ruined]} path]
+           (let [[eq _ mdd]
+                 (reduce (fn [[eq pk mdd] idx]
+                           (let [r   (double (nth trade-rets idx))
+                                 eq' (max 0.0 (* eq (+ 1.0 (* ff r))))
+                                 pk' (max pk eq')
+                                 dd  (if (pos? pk') (* 100.0 (/ (- pk' eq') pk')) 100.0)]
+                             [eq' pk' (max mdd dd)]))
+                         [1.0 1.0 0.0]
+                         path)]
+             {:dds    (conj dds mdd)
+              :terms  (conj terms eq)
+              :ruined (if (>= mdd lim) (inc ruined) ruined)}))
+         {:dds [] :terms [] :ruined 0}
+         draw-matrix)]
+    {:max-dds   dds
+     :terminals terms
+     :ruin-pct  (if (pos? n-tr) (* 100.0 (/ (double ruined) (double n-tr))) 0.0)}))
+
+(defn- solve-safe-f
+  "Binary search for largest f in [0.0, 1.0] under Common Random Numbers (`draw-matrix`)
+   satisfying `risk-of-ruin(f) <= prob-limit-pct` (Law #16)."
+  [trade-rets draw-matrix max-dd-limit-pct prob-limit-pct]
+  (let [at-1 (eval-mc-paths trade-rets draw-matrix 1.0 max-dd-limit-pct)]
+    (if (<= (:ruin-pct at-1) prob-limit-pct)
+      [1.0 at-1]
+      (loop [iter 0, lo 0.0, hi 1.0]
+        (if (>= iter 12)
+          [lo (eval-mc-paths trade-rets draw-matrix lo max-dd-limit-pct)]
+          (let [mid (* 0.5 (+ lo hi))
+                ev  (eval-mc-paths trade-rets draw-matrix mid max-dd-limit-pct)]
+            (if (<= (:ruin-pct ev) prob-limit-pct)
+              (recur (inc iter) mid hi)
+              (recur (inc iter) lo mid))))))))
+
+(defn- build-dd-histogram [dds n-bins]
+  (if (empty? dds)
+    []
+    (let [mx   (max 1.0 (double (apply max dds)))
+          bw   (/ mx (double n-bins))
+          cnts (reduce (fn [v dd]
+                         (let [bi (min (dec n-bins) (max 0 (long (cpp/floor (/ (double dd) bw)))))]
+                           (update v bi inc)))
+                       (vec (repeat n-bins 0))
+                       dds)]
+      (vec (map-indexed (fn [i c]
+                          {:bin-start (* (double i) bw)
+                           :bin-end   (* (double (inc i)) bw)
+                           :bin-mid   (* (+ (double i) 0.5) bw)
+                           :count     c})
+                        cnts)))))
+
+(defn run-monte-carlo
+  "Pure seeded Monte Carlo resampler (Gap #16, Bandy Ep. 061 / Davey):
+   Accepts closed `trades` (or numeric trade-return vector), `initial-capital`, and `opts`.
+   Returns [:ok {:seed :trials :mode :trade-count :dd-median-pct :dd-p95-pct :dd-p99-pct
+                 :risk-of-ruin-pct :safe-f :car-25 :dd-histogram :terminal-p25 :terminal-p50
+                 :warnings}] or [:err ...]."
+  ([trades initial-capital] (run-monte-carlo trades initial-capital {}))
+  ([trades initial-capital opts]
+   (r/rbind
+    (validate-mc-opts (or opts {}))
+    (fn [{:keys [trials seed mode max-dd-limit-pct prob-limit-pct horizon-trades horizon-years]}]
+      (let [rets (if (and (seq trades) (number? (first trades)))
+                   (mapv double trades)
+                   (extract-trade-returns trades initial-capital))
+            n    (count rets)]
+        (if (zero? n)
+          (r/ok {:seed             seed
+                 :trials           trials
+                 :mode             mode
+                 :trade-count      0
+                 :max-dd-limit-pct max-dd-limit-pct
+                 :prob-limit-pct   prob-limit-pct
+                 :dd-median-pct    nil
+                 :dd-p95-pct       nil
+                 :dd-p99-pct       nil
+                 :risk-of-ruin-pct nil
+                 :safe-f           nil
+                 :car-25           nil
+                 :terminal-p25     nil
+                 :terminal-p50     nil
+                 :dd-histogram     []
+                 :warnings         [(r/warn :mc-no-trades "MONTE CARLO: 0 closed trades; metrics are nil.")]})
+          (let [k          (if (= :without-replacement mode)
+                             n
+                             (long (or horizon-trades n)))
+                draw-mat   (build-draw-matrix n k trials mode seed)
+                base-ev    (eval-mc-paths rets draw-mat 1.0 max-dd-limit-pct)
+                dds        (:max-dds base-ev)
+                dd-p50     (bt/percentile dds 0.50)
+                dd-p95     (bt/percentile dds 0.95)
+                dd-p99     (bt/percentile dds 0.99)
+                ruin-1     (:ruin-pct base-ev)
+                [sf sf-ev] (solve-safe-f rets draw-mat max-dd-limit-pct prob-limit-pct)
+                t-p25      (bt/percentile (:terminals sf-ev) 0.25)
+                t-p50      (bt/percentile (:terminals sf-ev) 0.50)
+                car-25     (when (and (pos? sf) t-p25 (pos? (double t-p25)))
+                             (let [c (* 100.0 (- (cpp/pow (double t-p25) (/ 1.0 horizon-years)) 1.0))]
+                               (when (m/finite-num? c) c)))
+                warnings   (cond-> []
+                             (< n 15)
+                             (conj (r/warn :mc-critical-n
+                                           (format "MONTE CARLO: critical low N={} (<15 trades); tail estimates are noisy." n)
+                                           {:trade-count n}))
+                             (and (>= n 15) (< n 30))
+                             (conj (r/warn :mc-low-n
+                                           (format "MONTE CARLO: low N={} (<30 trades)." n)
+                                           {:trade-count n})))]
+            (r/ok {:seed             seed
+                   :trials           trials
+                   :mode             mode
+                   :trade-count      n
+                   :horizon-trades   k
+                   :max-dd-limit-pct max-dd-limit-pct
+                   :prob-limit-pct   prob-limit-pct
+                   :dd-median-pct    dd-p50
+                   :dd-p95-pct       dd-p95
+                   :dd-p99-pct       dd-p99
+                   :risk-of-ruin-pct ruin-1
+                   :safe-f           sf
+                   :safe-f-ruin-pct  (:ruin-pct sf-ev)
+                   :car-25           car-25
+                   :terminal-p25     t-p25
+                   :terminal-p50     t-p50
+                   :dd-histogram     (build-dd-histogram dds 16)
+                   :warnings         warnings}))))))))
+
+;; ---------- Gap #17: Rolling N-Trade Regimes & State-Signal Bar Analytics ----------
+
+(defn compute-period-regimes
+  "Pure rolling N-trade regime tracker + per-bar state-signal summary (Gap #17).
+   Accepts a backtest result map and optional `{:rolling-window 10}`."
+  ([bt-res] (compute-period-regimes bt-res {}))
+  ([{:keys [trades position-state yearly-curves equity-curve outlier-sensitivity kpis]}
+    {:keys [rolling-window] :or {rolling-window 10}}]
+   (let [closed   (vec (filter #(some? (:pnl %)) trades))
+         n-closed (count closed)
+         win      (max 2 (min (long rolling-window) (max 2 n-closed)))
+         rolling  (if (< n-closed win)
+                    []
+                    (vec (for [end-i (range win (inc n-closed))
+                               :let [slice  (subvec closed (- end-i win) end-i)
+                                     wins   (count (filter #(pos? (double (:pnl %))) slice))
+                                     gwin   (reduce + 0.0 (map #(max 0.0 (double (:pnl %))) slice))
+                                     gloss  (reduce + 0.0 (map #(max 0.0 (- (double (:pnl %)))) slice))
+                                     net    (reduce + 0.0 (map #(double (:pnl %)) slice))
+                                     rs     (keep :realized-r slice)
+                                     avg-r  (when (seq rs) (/ (reduce + 0.0 rs) (double (count rs))))
+                                     pf     (when (pos? gloss) (/ gwin gloss))]]
+                           {:end-idx      end-i
+                            :t-sec        (:t-sec (last slice))
+                            :win-rate-pct (* 100.0 (/ (double wins) (double win)))
+                            :avg-r        avg-r
+                            :pf           (when (and pf (m/finite-num? pf)) pf)
+                            :net-pnl      net})))
+         pos-st   (vec (or position-state []))
+         n-bars   (count pos-st)
+         long-st  (filterv #(= :long (:state %)) pos-st)
+         flat-st  (filterv #(= :flat (:state %)) pos-st)
+         mean-fn  (fn [xs] (when (seq xs) (/ (reduce + 0.0 xs) (double (count xs)))))
+         long-ret (mean-fn (map :bar-ret long-st))
+         yr-curv  (if (seq yearly-curves)
+                    yearly-curves
+                    (bt/compute-yearly-curves (or equity-curve [])))]
+     {:rolling-window      win
+      :rolling-regimes     rolling
+      :yearly-curves       yr-curv
+      :bar-count           n-bars
+      :long-bars           (count long-st)
+      :flat-bars           (count flat-st)
+      :time-in-market-pct  (if (pos? n-bars) (* 100.0 (/ (double (count long-st)) (double n-bars))) 0.0)
+      :mean-long-bar-ret   long-ret
+      :outlier-sensitivity (or outlier-sensitivity
+                               {:return-full-pct    (:total-return-pct kpis)
+                                :return-ex-top-1    (:return-ex-top-1 kpis)
+                                :return-ex-top-3    (:return-ex-top-3 kpis)
+                                :return-ex-worst-1  (:return-ex-worst-1 kpis)
+                                :top-1-share-pct    (:top-1-share-pct kpis)
+                                :outlier-dependent? (:outlier-dependent? kpis)})})))
+
+;; ---------- 1-Slot Pure Memo Caches for 60fps Studio ----------
+
+(defn cached-wfa [cache-atom key-vec spec cs fx-fn opts]
+  (let [prev @cache-atom]
+    (if (and prev (= (:key prev) key-vec))
+      (:val prev)
+      (let [v (run-walk-forward spec cs fx-fn opts)]
+        (reset! cache-atom {:key key-vec :val v})
+        v))))
+
+(defn cached-mc [cache-atom key-vec trades cap opts]
+  (let [prev @cache-atom]
+    (if (and prev (= (:key prev) key-vec))
+      (:val prev)
+      (let [v (run-monte-carlo trades cap opts)]
+        (reset! cache-atom {:key key-vec :val v})
+        v))))
+
+(defn cached-plateau [cache-atom key-vec runs opts]
+  (let [prev @cache-atom]
+    (if (and prev (= (:key prev) key-vec))
+      (:val prev)
+      (let [v (analyze-parameter-plateau runs opts)]
+        (reset! cache-atom {:key key-vec :val v})
+        v))))
+
+(defn cached-regimes [cache-atom cs bt-res]
+  (let [prev @cache-atom]
+    (if (and prev (identical? (:cs prev) cs) (identical? (:bt prev) bt-res))
+      (:val prev)
+      (let [v (compute-period-regimes bt-res)]
+        (reset! cache-atom {:cs cs :bt bt-res :val v})
+        v))))
+
+;; ---------- Executable Algebraic Law Checkers (Laws #13-#18) ----------
+
+(defn check-o8-wfa-laws
+  "Checks Law #14 (WFA Stitching Conservation & Disjoint OOS Intervals) on a WFA result."
+  [{:keys [folds stitched-oos-return-pct]}]
+  (let [prod-ret (reduce (fn [m f] (* m (+ 1.0 (/ (double (:oos-return-pct f)) 100.0))))
+                         1.0 folds)
+        exp-ret  (* 100.0 (- prod-ret 1.0))
+        disjoint? (every? true?
+                          (for [i (range (dec (count folds)))]
+                            (<= (long (:oos-end (nth folds i)))
+                                (long (:oos-start (nth folds (inc i)))))))
+        fails    (cond-> []
+                   (> (cpp/fabs (- (double stitched-oos-return-pct) exp-ret)) 1e-5)
+                   (conj :law14-stitching-conservation)
+                   (not disjoint?)
+                   (conj :law14-oos-disjointness))]
+    {:ok? (empty? fails) :failures fails}))
+
+(defn check-o8-mc-laws
+  "Checks Law #15 (MC Quantile Ordering & Bounds) and Law #16 (Safe-F Tail Soundness)."
+  [{:keys [trade-count dd-median-pct dd-p95-pct dd-p99-pct safe-f safe-f-ruin-pct prob-limit-pct]}]
+  (let [eps 1e-6
+        fails
+        (if (zero? (long trade-count))
+          (cond-> []
+            (or (some? dd-median-pct) (some? dd-p95-pct) (some? safe-f))
+            (conj :law16-mc-zero-trade-nil-safety))
+          (cond-> []
+            (not (and (<= (- eps) (double dd-median-pct) (+ (double dd-p95-pct) eps))
+                      (<= (double dd-p95-pct) (+ (double dd-p99-pct) eps))
+                      (<= (double dd-p99-pct) (+ 100.0 eps))))
+            (conj :law15-mc-quantile-ordering)
+
+            (not (and (<= (- eps) (double safe-f) (+ 1.0 eps))
+                      (<= (double safe-f-ruin-pct) (+ (double prob-limit-pct) 0.5))))
+            (conj :law16-safe-f-tail-soundness)))]
+    {:ok? (empty? fails) :failures fails}))
+
+(defn check-o8-state-and-outlier-laws
+  "Checks Law #18 (State-Signal 1:1 Conservation & Outlier Monotonicity)."
+  [{:keys [equity-curve position-state kpis]}]
+  (let [tot  (double (or (:total-return-pct kpis) 0.0))
+        ex1  (:return-ex-top-1 kpis)
+        ex3  (:return-ex-top-3 kpis)
+        fails
+        (cond-> []
+          (not= (count equity-curve) (count position-state))
+          (conj :law18-position-state-length)
+
+          (and (some? ex1) (> (double ex1) (+ tot 1e-6)))
+          (conj :law18-ex-top-1-monotonicity)
+
+          (and (some? ex1) (some? ex3) (> (double ex3) (+ (double ex1) 1e-6)))
+          (conj :law18-ex-top-3-monotonicity))]
+    {:ok? (empty? fails) :failures fails}))

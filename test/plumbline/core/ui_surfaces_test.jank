@@ -165,4 +165,16 @@
             [(count (:row1 rows-zero))
              (count (:row2 rows-zero))
              (:value (second (:row1 rows-zero)))
-             (:value (second (:row2 rows-zero)))])))
+             (:value (second (:row2 rows-zero)))])
+
+    ;; 6. Wave 5 (O8) Validation surface controls & observation laws
+    (let [s-o8     (surf/backtest-controls-surface (assoc base-state :bt-lower-view "Validation (O8)"))
+          lv-desc  (surf/control-by-id s-o8 :bt-lower-view)
+          sub-desc (surf/control-by-id s-o8 :bt-o8-subview)
+          mc-desc  (surf/control-by-id s-o8 :bt-mc-trials)]
+      (check! "O8 backtest-controls-surface passes facade/check-surface" [] (facade/check-surface s-o8))
+      (check! "O8 Lower View includes Validation (O8)" true (boolean (some #(= "Validation (O8)" %) (:options lv-desc))))
+      (check! "O8 Sub-View exposes 4 views" 4 (count (:options sub-desc)))
+      (check! "O8 MC Trials bounded-numeric clamps out-of-range input"
+              {:cmd {:type :studio/set-o8 :key :bt-mc-trials} :value 2000.0}
+              (facade/simulate-select mc-desc 50000.0)))))

@@ -221,6 +221,29 @@
   (click! ctx (str "Inspect #" (inc (long idx))))
   (step! ctx 3))
 
+(defn select-o8-subview!
+  "Switches the Validation (O8) sub-view ('Walk-Forward', 'Monte Carlo', 'Plateau Grid', 'Regimes & Stress')."
+  [ctx subview-label]
+  (select-combo! ctx "O8 Sub-View" subview-label 3))
+
+(defn run-wfa!
+  "Clicks 'Run WFA' in the Validation (O8) Walk-Forward sub-view."
+  [ctx]
+  (click! ctx "Run WFA")
+  (step! ctx 3))
+
+(defn run-mc!
+  "Clicks 'Run MC' in the Validation (O8) Monte Carlo sub-view."
+  [ctx]
+  (click! ctx "Run MC")
+  (step! ctx 3))
+
+(defn run-plateau!
+  "Clicks 'Run Plateau' in the Validation (O8) Plateau Grid sub-view."
+  [ctx]
+  (click! ctx "Run Plateau")
+  (step! ctx 3))
+
 (defn screenshot!
   "Captures the current OpenGL framebuffer to PNG (or returns :err under :null backend)."
   [_ctx path]
