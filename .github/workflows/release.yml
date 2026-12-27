@@ -38,7 +38,7 @@ jobs:
       - name: Smoke test
         run: |
           chmod +x target/plumbline-cli.com target/plumbline-studio.com
-          python3 test/e2e_mock_plumbline.py ./target/plumbline-cli.com .
+          python3 test/e2e_mock_sparcero.py ./target/plumbline-cli.com .
           KIT_SMOKE_COMBO=1 JANK_GUI_FRAMES=60 timeout 120 xvfb-run -a \
             -s "-screen 0 1280x800x24" ./target/plumbline-studio.com \
             | tee /tmp/gui.out
