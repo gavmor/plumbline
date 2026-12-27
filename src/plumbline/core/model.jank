@@ -86,28 +86,81 @@
         s1   (nth-sunday-epoch year 11 1 6)]
     (and (>= t s0) (< t s1))))
 
+(def exchange-session-schedules
+  "Data-directed table of supported exchange regular session schedules (local minutes & UTC offsets).
+   EU CET/CEST: 09:00-17:30 (+60/+120); UK GMT/BST: 08:00-16:30 (+0/+60); US EST/EDT: 09:30-16:00 (-300/-240)."
+  {:XLON {:dst-fn eu-uk-dst? :open-local 480 :close-local 990  :summer-offset 60   :winter-offset 0}
+   :XETR {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+   :XPAR {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+   :XAMS {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+   :XMIL {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+   :XMAD {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+   :XSWX {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+   :IEX  {:dst-fn us-dst?    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}
+   :IEXG {:dst-fn us-dst?    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}
+   :XNAS {:dst-fn us-dst?    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}
+   :XNYS {:dst-fn us-dst?    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}})
+
 (def exchange-close-schedules
-  "Data-directed table of supported exchange regular close times in UTC minutes."
-  {:XLON {:dst-fn eu-uk-dst? :summer 930  :winter 990}
-   :XETR {:dst-fn eu-uk-dst? :summer 930  :winter 990}
-   :XPAR {:dst-fn eu-uk-dst? :summer 930  :winter 990}
-   :XAMS {:dst-fn eu-uk-dst? :summer 930  :winter 990}
-   :XMIL {:dst-fn eu-uk-dst? :summer 930  :winter 990}
-   :XMAD {:dst-fn eu-uk-dst? :summer 930  :winter 990}
-   :XSWX {:dst-fn eu-uk-dst? :summer 930  :winter 990}
-   :IEX  {:dst-fn us-dst?    :summer 1200 :winter 1260}
-   :IEXG {:dst-fn us-dst?    :summer 1200 :winter 1260}
-   :XNAS {:dst-fn us-dst?    :summer 1200 :winter 1260}
-   :XNYS {:dst-fn us-dst?    :summer 1200 :winter 1260}})
+  "Backward-compatible close schedule table derived from `exchange-session-schedules`."
+  (into {}
+        (map (fn [[mic {:keys [dst-fn close-local summer-offset winter-offset]}]]
+               [mic {:dst-fn dst-fn
+                     :summer (- (long close-local) (long summer-offset))
+                     :winter (- (long close-local) (long winter-offset))}]))
+        exchange-session-schedules))
+
+(defn- norm-mic-kw [mic]
+  (cond
+    (keyword? mic) (keyword (str/upper-case (name mic)))
+    (and (string? mic) (not (str/blank? mic))) (keyword (str/upper-case (str/trim mic)))
+    :else nil))
+
+(defn exchange-session-info
+  "Returns DST-adjusted {:mic :open-local :close-local :open-utc :close-utc :tz-offset-min :dst?}
+   for known `mic` at `t-sec`, or nil if unknown."
+  [mic t-sec]
+  (let [m-kw (norm-mic-kw mic)]
+    (when-let [{:keys [dst-fn open-local close-local summer-offset winter-offset]}
+               (get exchange-session-schedules m-kw)]
+      (let [dst? (boolean (dst-fn t-sec))
+            off  (long (if dst? summer-offset winter-offset))]
+        {:mic           m-kw
+         :open-local    (long open-local)
+         :close-local   (long close-local)
+         :open-utc      (- (long open-local) off)
+         :close-utc     (- (long close-local) off)
+         :tz-offset-min off
+         :dst?          dst?}))))
+
+(defn exchange-open-utc-min
+  "Returns DST-adjusted regular open time in UTC minutes for `mic` on `t-sec`, or nil if unknown."
+  [mic t-sec]
+  (:open-utc (exchange-session-info mic t-sec)))
 
 (defn exchange-close-utc-min
   "Returns DST-adjusted regular close time in UTC minutes for `mic` on `t-sec`, or nil if unknown."
   [mic t-sec]
-  (let [m-kw (if (keyword? mic)
-               (keyword (str/upper-case (name mic)))
-               (when (string? mic) (keyword (str/upper-case (str/trim mic)))))]
-    (when-let [{:keys [dst-fn summer winter]} (get exchange-close-schedules m-kw)]
-      (if (dst-fn t-sec) summer winter))))
+  (:close-utc (exchange-session-info mic t-sec)))
+
+(defn exchange-local-clock
+  "Returns exchange-local clock map {:session-date :minute-of-day :utc-minute
+   :open-local :close-local :tz-offset-min :known-mic?} for `mic` at `t-sec`.
+   Falls back cleanly to UTC (offset 0, open-local nil) for unknown/:LOCAL MICs."
+  [mic t-sec]
+  (let [t        (double (or t-sec 0.0))
+        info     (exchange-session-info mic t)
+        tz-off   (long (or (:tz-offset-min info) 0))
+        loc-sec  (+ t (* 60.0 (double tz-off)))
+        utc-min  (long (utc-minute-of-day t))
+        loc-min  (long (utc-minute-of-day loc-sec))]
+    {:session-date  (epoch-sec->iso-date loc-sec)
+     :minute-of-day loc-min
+     :utc-minute    utc-min
+     :open-local    (:open-local info)
+     :close-local   (:close-local info)
+     :tz-offset-min tz-off
+     :known-mic?    (boolean (some? info))}))
 
 (defn- digit-char? [ch]
   (let [c (int ch)]

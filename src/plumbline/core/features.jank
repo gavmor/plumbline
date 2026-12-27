@@ -1,0 +1,924 @@
+(ns plumbline.core.features
+  (:include "cmath")
+  (:require [clojure.string :as str]
+            [plumbline.core.backtest :as bt]
+            [plumbline.core.model :as m]
+            [plumbline.core.result :as r]))
+
+;; Wave 6 (O9): 100% Stateless Entry Feature Column Cruncher, Declarative :expr
+;; AST Interval-Simplifier, and Two-Pass Stateful Verify Filter (RFC #4 Option A).
+;; - Zero atoms, zero caches (all Studio caches live strictly in plumbline.studio).
+;; - Total on degenerate inputs (N=0, N=1, all-nil, all-tied -> [:crunch/insufficient-buckets ...]).
+;; - All warnings flow strictly through `plumbline.core.result/warn` + `merge-warnings`.
+
+;; ---------- 14-Column Canonical Registry & Applicative Validators ----------
+
+(def starter-feature-columns
+  "The 14 canonical causal entry features captured at decision bar t-1."
+  [{:key :rvol            :label "RVOL"          :unit :ratio :fmt "{:.2f}x"}
+   {:key :gap-pct         :label "Gap %"         :unit :frac  :fmt "{:+.2f}%"}
+   {:key :or-range-pct    :label "OR Range %"    :unit :frac  :fmt "{:.2f}%"}
+   {:key :vwap-dist-bps   :label "VWAP Dist bps" :unit :bps   :fmt "{:+.1f}"}
+   {:key :minute-of-day   :label "Minute of Day" :unit :min   :fmt "{:.0f}m"}
+   {:key :session-minute  :label "Session Min"   :unit :min   :fmt "{:.0f}m"}
+   {:key :atr-pct         :label "ATR %"         :unit :pct   :fmt "{:.2f}%"}
+   {:key :bar-range-atr   :label "Bar Range/ATR" :unit :atr   :fmt "{:.2f}x"}
+   {:key :day-range-pos   :label "Day Range Pos" :unit :unit  :fmt "{:.2f}"}
+   {:key :trend-slope-atr :label "Trend Slope"   :unit :atr   :fmt "{:+.2f}"}
+   {:key :gap-atr         :label "Gap / ATR"     :unit :atr   :fmt "{:+.2f}"}
+   {:key :or-dist-atr     :label "OR Dist / ATR" :unit :atr   :fmt "{:+.2f}"}
+   {:key :cum-rvol        :label "Cum RVOL"      :unit :ratio :fmt "{:.2f}x"}
+   {:key :atr-14          :label "ATR (14)"      :unit :px    :fmt "{:.3f}"}])
+
+(def starter-feature-key-set
+  (set (map :key starter-feature-columns)))
+
+(defn column-spec [col-kw]
+  (or (first (filter #(= col-kw (:key %)) starter-feature-columns))
+      {:key col-kw :label (name col-kw) :unit :raw :fmt "{:.4f}"}))
+
+(defn validate-crunch-opts
+  "Applicative validation over Column Cruncher options via `r/validate-all`."
+  [{:keys [buckets col prune-mode] :as opts}]
+  (let [b      (if (nil? buckets) 4 buckets)
+        checks [(fn [_]
+                  (if (and (integer? b) (>= (long b) 2) (<= (long b) 10))
+                    (r/ok :buckets)
+                    (r/err :invalid-crunch-buckets :crunch-buckets
+                           "crunch-buckets must be an integer in [2..10]")))
+                (fn [_]
+                  (if (or (nil? col) (keyword? col))
+                    (r/ok :col)
+                    (r/err :invalid-crunch-col :crunch-col
+                           (str "crunch-col must be a keyword; got: " (pr-str col)))))
+                (fn [_]
+                  (if (or (nil? prune-mode) (contains? #{:exclude-worst :keep-top} prune-mode))
+                    (r/ok :prune-mode)
+                    (r/err :invalid-prune-mode :prune-mode
+                           (str "prune-mode must be :exclude-worst or :keep-top; got: " (pr-str prune-mode)))))]]
+    (r/rmap (r/validate-all (map #(% opts)) checks)
+            (constantly (assoc opts :buckets (long b))))))
+
+(defn validate-orb-opts
+  "Applicative validation over ORB strategy options via `r/validate-all`."
+  [{:keys [or-minutes min-gap-pct min-rvol stop-or max-entries-per-day] :as opts}]
+  (let [om     (if (nil? or-minutes) 15 or-minutes)
+        checks [(fn [_]
+                  (if (and (integer? om) (>= (long om) 1) (<= (long om) 240))
+                    (r/ok :or-minutes)
+                    (r/err :invalid-or-minutes :or-minutes
+                           "or-minutes must be an integer in [1..240]")))
+                (fn [_]
+                  (if (or (nil? min-gap-pct) (and (m/finite-num? min-gap-pct) (>= (double min-gap-pct) 0.0)))
+                    (r/ok :min-gap-pct)
+                    (r/err :invalid-min-gap-pct :min-gap-pct
+                           "min-gap-pct must be a finite number >= 0")))
+                (fn [_]
+                  (if (or (nil? min-rvol) (and (m/finite-num? min-rvol) (>= (double min-rvol) 0.0)))
+                    (r/ok :min-rvol)
+                    (r/err :invalid-min-rvol :min-rvol
+                           "min-rvol must be a finite number >= 0")))
+                (fn [_]
+                  (if (or (nil? stop-or) (contains? #{:low :mid} stop-or))
+                    (r/ok :stop-or)
+                    (r/err :invalid-stop-or :stop-or
+                           (str "stop-or must be :low or :mid; got: " (pr-str stop-or)))))
+                (fn [_]
+                  (if (or (nil? max-entries-per-day)
+                          (and (integer? max-entries-per-day) (pos? (long max-entries-per-day))))
+                    (r/ok :max-entries-per-day)
+                    (r/err :invalid-max-entries-per-day :max-entries-per-day
+                           "max-entries-per-day must be nil or a positive integer")))]]
+    (r/rmap (r/validate-all (map #(% opts)) checks)
+            (constantly (assoc opts :or-minutes (long om))))))
+
+;; ---------- Pure Statistical Helpers (Midrank Spearman, Welch t, Abramowitz-Stegun HLZ) ----------
+
+(defn- closed-trades-of [trades]
+  (vec (filter #(some? (:pnl %)) trades)))
+
+(defn- midranks
+  "Tie-safe 1-based midranks for numeric vector `xs`."
+  [xs]
+  (let [n       (count xs)
+        indexed (vec (sort-by (fn [[v i]] [(double v) i])
+                              (map-indexed (fn [i v] [(double v) i]) xs)))
+        out     (vec (repeat n 0.0))]
+    (loop [pos 0, acc out]
+      (if (>= pos n)
+        acc
+        (let [v0  (first (nth indexed pos))
+              end (loop [j (inc pos)]
+                    (if (and (< j n) (<= (cpp/fabs (- (first (nth indexed j)) v0)) 1e-12))
+                      (recur (inc j))
+                      j))
+              avg-r (* 0.5 (+ (double (inc pos)) (double end)))
+              acc'  (loop [k pos, a acc]
+                      (if (= k end)
+                        a
+                        (recur (inc k) (assoc a (second (nth indexed k)) avg-r))))]
+          (recur end acc'))))))
+
+(defn spearman-rho
+  "Tie-safe Spearman rank correlation between numeric vectors `xs` and `ys`. Returns nil if n < 2 or zero variance."
+  [xs ys]
+  (let [n (min (count xs) (count ys))]
+    (when (>= n 2)
+      (let [rx   (midranks (subvec (vec xs) 0 n))
+            ry   (midranks (subvec (vec ys) 0 n))
+            mx   (/ (reduce + 0.0 rx) (double n))
+            my   (/ (reduce + 0.0 ry) (double n))
+            sums (loop [i 0, sxy 0.0, sxx 0.0, syy 0.0]
+                   (if (= i n)
+                     [sxy sxx syy]
+                     (let [dx (- (double (nth rx i)) mx)
+                           dy (- (double (nth ry i)) my)]
+                       (recur (inc i)
+                              (+ sxy (* dx dy))
+                              (+ sxx (* dx dx))
+                              (+ syy (* dy dy))))))
+            [sxy sxx syy] sums
+            den  (cpp/sqrt (* sxx syy))]
+        (when (> den 1e-12)
+          (max -1.0 (min 1.0 (/ sxy den))))))))
+
+(defn- sample-mean-var [xs]
+  (let [n (count xs)]
+    (when (pos? n)
+      (let [m (/ (reduce + 0.0 xs) (double n))
+            v (if (> n 1)
+                (/ (reduce (fn [acc x] (let [d (- (double x) m)] (+ acc (* d d)))) 0.0 xs)
+                   (double (dec n)))
+                0.0)]
+        {:n n :mean m :var v}))))
+
+(defn welch-t-stat
+  "Two-sample Welch t-statistic comparing numeric vectors `xs` vs `ys`. Returns 0.0 when degenerate."
+  [xs ys]
+  (let [sx (sample-mean-var xs)
+        sy (sample-mean-var ys)]
+    (if (and sx sy (>= (:n sx) 2) (>= (:n sy) 2))
+      (let [se (cpp/sqrt (+ (/ (double (:var sx)) (double (:n sx)))
+                            (/ (double (:var sy)) (double (:n sy)))))]
+        (if (> se 1e-12)
+          (/ (- (double (:mean sx)) (double (:mean sy))) se)
+          0.0))
+      0.0)))
+
+(defn norm-inv
+  "Abramowitz & Stegun 26.2.23 rational approximation of Phi^{-1}(p) for p in (0, 1)."
+  [p]
+  (let [pd (max 1e-12 (min (- 1.0 1e-12) (double p)))
+        hi? (>= pd 0.5)
+        q   (if hi? (- 1.0 pd) pd)
+        t   (cpp/sqrt (* -2.0 (cpp/log q)))
+        num (+ 2.515517 (* 0.802853 t) (* 0.010328 t t))
+        den (+ 1.0 (* 1.432788 t) (* 0.189269 t t) (* 0.001308 t t t))
+        z   (- t (/ num den))]
+    (if hi? z (- z))))
+
+(defn mt-t-hurdle
+  "Harvey-Liu-Zhu / Bonferroni multiple-testing two-sided t-hurdle for `m` columns at alpha=0.05."
+  [m]
+  (let [mc    (max 1.0 (double (or m 1)))
+        alpha (/ 0.05 mc)
+        p     (- 1.0 (* 0.5 alpha))]
+    (norm-inv p)))
+
+;; ---------- Tie-Safe Remaining-Mass Adaptive Partitioning (Law #22) ----------
+
+(defn- group-atomic-runs
+  "Groups sorted `[{:idx :val :trade} ...]` into atomic tie runs [{:val v :items [...]} ...]."
+  [sorted-items]
+  (reduce
+   (fn [runs item]
+     (if (and (seq runs)
+              (<= (cpp/fabs (- (double (:val item)) (double (:val (peek runs))))) 1e-12))
+       (update-in runs [(dec (count runs)) :items] conj item)
+       (conj runs {:val (double (:val item)) :items [item]})))
+   []
+   sorted-items))
+
+(defn partition-tie-safe-buckets
+  "Total O(N log N) run-grouped remaining-mass adaptive partitioning (Law #22).
+   Guarantees:
+   - Tie runs are atomic (never split across two buckets)
+   - Strict separation: max(B_b) < min(B_{b+1}) for all adjacent buckets
+   - Zero dropped or duplicated trades: sum(bucket :count) + missing-count == closed-count
+   - Total on degenerate inputs (0 trades, 1 trade, all-nil, all-tied): returns explicit
+     :status [:crunch/insufficient-buckets {:reason ...}] with zero exceptions."
+  [closed-trades col-kw requested-k]
+  (let [closed  (closed-trades-of closed-trades)
+        req-k   (max 2 (long (or requested-k 4)))
+        indexed (map-indexed (fn [i tr]
+                               (let [v (get-in tr [:features col-kw])]
+                                 {:idx i :val v :trade tr}))
+                             closed)
+        valid   (vec (filter #(and (some? (:val %)) (m/finite-num? (:val %))) indexed))
+        missing (vec (remove #(and (some? (:val %)) (m/finite-num? (:val %))) indexed))
+        n-valid (count valid)
+        n-miss  (count missing)]
+    (cond
+      (empty? closed)
+      {:status        [:crunch/insufficient-buckets {:reason :empty-trades}]
+       :valid-count   0
+       :missing-count 0
+       :missing-items []
+       :buckets       []
+       :cutpoints     []}
+
+      (zero? n-valid)
+      {:status        [:crunch/insufficient-buckets {:reason :all-values-missing}]
+       :valid-count   0
+       :missing-count n-miss
+       :missing-items missing
+       :buckets       []
+       :cutpoints     []}
+
+      :else
+      (let [sorted (vec (sort-by (fn [{:keys [val idx]}] [(double val) (long idx)]) valid))
+            runs   (group-atomic-runs sorted)
+            n-runs (count runs)]
+        (if (< n-runs 2)
+          (let [v0 (:val (first runs))]
+            {:status        [:crunch/insufficient-buckets {:reason :all-values-tied}]
+             :valid-count   n-valid
+             :missing-count n-miss
+             :missing-items missing
+             :buckets       [{:bucket-idx 0 :min-val v0 :max-val v0 :items sorted}]
+             :cutpoints     []})
+          (let [k-eff   (min req-k n-runs)
+                grouped (loop [r-idx 0, rem-b k-eff, rem-n n-valid, acc []]
+                          (if (= rem-b 1)
+                            (let [rest-runs (subvec runs r-idx)
+                                  items     (vec (mapcat :items rest-runs))]
+                              (conj acc {:bucket-idx (count acc)
+                                         :min-val    (:val (first rest-runs))
+                                         :max-val    (:val (peek rest-runs))
+                                         :items      items}))
+                            (let [target (/ (double rem-n) (double rem-b))
+                                  max-end (- n-runs (dec rem-b))
+                                  ;; Always take at least 1 run; add next runs while closer to target
+                                  [end-idx taken-n]
+                                  (loop [j (inc r-idx)
+                                         cnt (count (:items (nth runs r-idx)))]
+                                    (if (>= j max-end)
+                                      [j cnt]
+                                      (let [nxt-cnt (+ cnt (count (:items (nth runs j))))]
+                                        (if (<= (cpp/fabs (- (double nxt-cnt) target))
+                                                (cpp/fabs (- (double cnt) target)))
+                                          (recur (inc j) nxt-cnt)
+                                          [j cnt]))))
+                                  slice-runs (subvec runs r-idx end-idx)
+                                  items      (vec (mapcat :items slice-runs))]
+                              (recur end-idx
+                                     (dec rem-b)
+                                     (- rem-n taken-n)
+                                     (conj acc {:bucket-idx (count acc)
+                                                :min-val    (:val (first slice-runs))
+                                                :max-val    (:val (peek slice-runs))
+                                                :items      items})))))
+                cuts    (vec (for [b (range (dec (count grouped)))]
+                               (* 0.5 (+ (double (:max-val (nth grouped b)))
+                                         (double (:min-val (nth grouped (inc b))))))))]
+            {:status        [:crunch/ok {:k (count grouped)}]
+             :valid-count   n-valid
+             :missing-count n-miss
+             :missing-items missing
+             :buckets       grouped
+             :cutpoints     cuts}))))))
+
+;; ---------- Bucket Folding & Column Crunching (Monoid Reuse) ----------
+
+(defn- bucket-metric [b]
+  (if (some? (:avg-r b))
+    (double (:avg-r b))
+    (double (or (:avg-pnl b) 0.0))))
+
+(defn- trade-metric [tr]
+  (if (and (some? (:realized-r tr)) (m/finite-num? (:realized-r tr)))
+    (double (:realized-r tr))
+    (double (or (:pnl tr) 0.0))))
+
+(defn- summarize-bucket [{:keys [bucket-idx min-val max-val items]}]
+  (let [trs      (mapv :trade items)
+        idxs     (mapv :idx items)
+        n        (count trs)
+        {:keys [kpis]} (bt/finalize-trade-metrics trs)
+        exc      (bt/finalize-excursion-summary
+                  (bt/fold-map bt/excursion-monoid bt/trade->excursion trs))
+        tot-pnl  (reduce + 0.0 (map #(double (or (:pnl %) 0.0)) trs))
+        avg-pnl  (when (pos? n) (/ tot-pnl (double n)))
+        out-s    (bt/compute-outlier-sensitivity 10000.0 (+ 10000.0 tot-pnl) trs 0.0)
+        ex1-pnl  (when (some? (:return-ex-top-1 out-s))
+                   (* 100.0 (double (:return-ex-top-1 out-s))))]
+    {:bucket-idx         bucket-idx
+     :label              (str "B" (inc (long bucket-idx)))
+     :min-val            (double min-val)
+     :max-val            (double max-val)
+     :count              n
+     :n                  n
+     :win-rate-pct       (:win-rate-pct kpis)
+     :profit-factor      (:profit-factor kpis)
+     :total-pnl          tot-pnl
+     :avg-pnl            avg-pnl
+     :total-r            (:total-r kpis)
+     :avg-r              (:avg-r kpis)
+     :mean-mae-atr       (:mean-mae-atr exc)
+     :mean-mfe-atr       (:mean-mfe-atr exc)
+     :ex-top-1-pnl       ex1-pnl
+     :outlier-dependent? (boolean (or (:outlier-dependent? out-s)
+                                      (and (pos? tot-pnl) (some? ex1-pnl) (<= (double ex1-pnl) 0.0))))
+     :low-n?             (< n 15)
+     :trade-indices      idxs}))
+
+(defn- assign-to-cutpoints
+  "Projects items onto pre-fitted H1 cutpoints (zero H2 peeking)."
+  [items cutpoints]
+  (let [k    (inc (count cutpoints))
+        init (vec (repeat k []))]
+    (reduce (fn [acc item]
+              (let [v (double (:val item))
+                    b (loop [i 0]
+                        (if (or (= i (count cutpoints)) (<= v (double (nth cutpoints i))))
+                          i
+                          (recur (inc i))))]
+                (update acc b conj (:trade item))))
+            init
+            items)))
+
+(defn- compute-causal-split-stability
+  "Fits bucket cutpoints strictly on chronological H1, projects H2 onto H1's cutpoints,
+   and checks whether Spearman monotonicity flips sign from H1 to H2."
+  [closed col-kw req-k]
+  (let [valid-chron (->> closed
+                         (map-indexed (fn [i tr]
+                                        {:idx   i
+                                         :t     (double (or (:entry-t-sec tr) (:t-sec tr) i))
+                                         :val   (get-in tr [:features col-kw])
+                                         :trade tr}))
+                         (filter #(and (some? (:val %)) (m/finite-num? (:val %))))
+                         (sort-by (fn [{:keys [t idx]}] [t idx]))
+                         vec)
+        n           (count valid-chron)]
+    (if (< n 6)
+      {:rho-h1 nil :rho-h2 nil :split-flip? false :w-split 0.5}
+      (let [half (quot n 2)
+            h1   (subvec valid-chron 0 half)
+            h2   (subvec valid-chron half)
+            p1   (partition-tie-safe-buckets (mapv :trade h1) col-kw req-k)]
+        (if (not= :crunch/ok (first (:status p1)))
+          {:rho-h1 nil :rho-h2 nil :split-flip? false :w-split 0.5}
+          (let [b1s     (mapv summarize-bucket (:buckets p1))
+                cuts    (:cutpoints p1)
+                h2-bins (assign-to-cutpoints h2 cuts)
+                h1-ys   (mapv bucket-metric b1s)
+                rho1    (spearman-rho (vec (range (count b1s))) h1-ys)
+                h2-pairs (keep-indexed
+                          (fn [bi trs]
+                            (when (seq trs)
+                              [(double bi)
+                               (/ (reduce + 0.0 (map trade-metric trs)) (double (count trs)))]))
+                          h2-bins)
+                rho2    (when (>= (count h2-pairs) 2)
+                          (spearman-rho (mapv first h2-pairs) (mapv second h2-pairs)))
+                flip?   (boolean (and (some? rho1) (some? rho2)
+                                      (> (cpp/fabs (double rho1)) 1e-6)
+                                      (> (cpp/fabs (double rho2)) 1e-6)
+                                      (neg? (* (double rho1) (double rho2)))))
+                w-split (cond
+                          flip? 0.15
+                          (and (some? rho1) (some? rho2) (pos? (* (double rho1) (double rho2))))
+                          (+ 0.5 (* 0.5 (min 1.0 (cpp/fabs (double rho2)))))
+                          :else 0.5)]
+            {:rho-h1 rho1 :rho-h2 rho2 :split-flip? flip? :w-split w-split}))))))
+
+(defn crunch-column
+  "100% pure, stateless, total single-column cruncher (Wave 6 / O9).
+   Folds each tie-safe bucket via O6/O7/O8 monoids, computes Spearman monotonicity,
+   Welch t-stat vs HLZ multiple-testing hurdle, causal H1->H2 split stability,
+   composite :crunch-score in [0, 1], and unified monoidal `r/warn` notices."
+  ([closed-trades col-kw] (crunch-column closed-trades col-kw {}))
+  ([closed-trades col-kw {:keys [buckets m-tested] :or {buckets 4 m-tested 1}}]
+   (let [closed    (closed-trades-of closed-trades)
+         part      (partition-tie-safe-buckets closed col-kw buckets)
+         status    (:status part)
+         spec      (column-spec col-kw)
+         m-cnt     (max 1 (long (or m-tested 1)))
+         t-hurdle  (mt-t-hurdle m-cnt)
+         base-warn [(r/warn :cruncher-in-sample-only
+                            "COLUMN CRUNCHER: all bucket statistics are in-sample diagnostics; validate on OOS/WFA before trading."
+                            {:col col-kw})]]
+     (if (not= :crunch/ok (first status))
+       (let [b-sum (mapv summarize-bucket (:buckets part))]
+         {:col            col-kw
+          :label          (:label spec)
+          :status         status
+          :valid-count    (:valid-count part)
+          :missing-count  (:missing-count part)
+          :closed-count   (count closed)
+          :k              (count b-sum)
+          :buckets        b-sum
+          :cutpoints      []
+          :best-bucket    nil
+          :worst-bucket   nil
+          :spearman-rho   nil
+          :welch-t        0.0
+          :t-hurdle       t-hurdle
+          :rho-h1         nil
+          :rho-h2         nil
+          :split-flip?    false
+          :crunch-score   0.0
+          :warnings       base-warn})
+       (let [raw-bs   (:buckets part)
+             b-sums   (mapv summarize-bucket raw-bs)
+             k        (count b-sums)
+             metrics  (mapv bucket-metric b-sums)
+             rho      (spearman-rho (vec (range k)) metrics)
+             best-b   (apply max-key bucket-metric b-sums)
+             worst-b  (apply min-key bucket-metric b-sums)
+             best-xs  (mapv (comp trade-metric :trade) (:items (nth raw-bs (:bucket-idx best-b))))
+             worst-xs (mapv (comp trade-metric :trade) (:items (nth raw-bs (:bucket-idx worst-b))))
+             t-stat   (welch-t-stat best-xs worst-xs)
+             shrink   (/ (double (dec k)) (double k))
+             m-mono   (* (cpp/fabs (double (or rho 0.0))) shrink)
+             e-eff    (min 1.0 (/ (cpp/fabs (double t-stat)) (max 1.0 (double t-hurdle))))
+             split-m  (compute-causal-split-stability closed col-kw buckets)
+             score    (max 0.0 (min 1.0 (* m-mono e-eff (double (:w-split split-m)))))
+             low-n?   (boolean (some :low-n? b-sums))
+             best-int?  (and (>= k 3) (< 0 (:bucket-idx best-b) (dec k)))
+             worst-int? (and (>= k 3) (< 0 (:bucket-idx worst-b) (dec k)))
+             warns    (cond-> base-warn
+                        (or (> m-cnt 1) (< (cpp/fabs (double t-stat)) t-hurdle))
+                        (conj (r/warn :cruncher-multiple-testing
+                                      (format "MULTIPLE TESTING ({} cols): |t|={:.2f} vs HLZ hurdle {:.2f}."
+                                              m-cnt (cpp/fabs (double t-stat)) (double t-hurdle))
+                                      {:col col-kw :m-tested m-cnt :welch-t t-stat :t-hurdle t-hurdle}))
+
+                        low-n?
+                        (conj (r/warn :cruncher-low-n
+                                      (str "LOW-N BUCKETS (" (name col-kw) "): one or more buckets have < 15 closed trades.")
+                                      {:col col-kw :min-bucket-n (apply min (map :count b-sums))}))
+
+                        (:split-flip? split-m)
+                        (conj (r/warn :cruncher-split-flip
+                                      (format "SPLIT-HALF FLIP ({}): H1 rho={:+.2f} reversed to H2 rho={:+.2f} (likely noise/regime shift)."
+                                              (name col-kw) (double (:rho-h1 split-m)) (double (:rho-h2 split-m)))
+                                      {:col col-kw :rho-h1 (:rho-h1 split-m) :rho-h2 (:rho-h2 split-m)}))
+
+                        (:outlier-dependent? best-b)
+                        (conj (r/warn :bucket-outlier-hijacked
+                                      (str "OUTLIER HIJACK (" (name col-kw) " " (:label best-b) "): removing top winner(s) eliminates bucket edge.")
+                                      {:col col-kw :bucket (:bucket-idx best-b)}))
+
+                        (or best-int? worst-int?)
+                        (conj (r/warn :interior-spike-trap
+                                      (str "INTERIOR SPIKE (" (name col-kw) "): extreme bucket is interior (prefer monotonic tail filters).")
+                                      {:col col-kw :best (:bucket-idx best-b) :worst (:bucket-idx worst-b)})))]
+         {:col            col-kw
+          :label          (:label spec)
+          :status         status
+          :valid-count    (:valid-count part)
+          :missing-count  (:missing-count part)
+          :closed-count   (count closed)
+          :k              k
+          :buckets        b-sums
+          :cutpoints      (:cutpoints part)
+          :best-bucket    (:bucket-idx best-b)
+          :worst-bucket   (:bucket-idx worst-b)
+          :spearman-rho   rho
+          :welch-t        t-stat
+          :t-hurdle       t-hurdle
+          :rho-h1         (:rho-h1 split-m)
+          :rho-h2         (:rho-h2 split-m)
+          :split-flip?    (:split-flip? split-m)
+          :crunch-score   score
+          :warnings       warns})))))
+
+(defn crunch-all-columns
+  "Crunches all requested (default: 14 starter) entry-feature columns, ranks them
+   descending by `:crunch-score` (breaking ties by |Welch t|, then column name),
+   and returns `{:buckets :closed-count :m-tested :ranked [...] :by-col {...} :warnings [...]}`."
+  ([closed-trades] (crunch-all-columns closed-trades {}))
+  ([closed-trades {:keys [buckets columns] :or {buckets 4}}]
+   (let [closed   (closed-trades-of closed-trades)
+         cols     (vec (or columns (mapv :key starter-feature-columns)))
+         m-cnt    (max 1 (count cols))
+         results  (mapv #(crunch-column closed % {:buckets buckets :m-tested m-cnt}) cols)
+         ranked   (vec (sort-by (fn [{:keys [crunch-score welch-t status col]}]
+                                  [(if (= :crunch/ok (first status)) 0 1)
+                                   (- (double crunch-score))
+                                   (- (cpp/fabs (double (or welch-t 0.0))))
+                                   (name col)])
+                                results))
+         by-col   (into {} (map (fn [c] [(:col c) c]) results))
+         warns    (reduce (fn [acc c] (r/merge-warnings acc (:warnings c)))
+                          []
+                          (take 3 ranked))]
+     {:buckets      (long buckets)
+      :closed-count (count closed)
+      :m-tested     m-cnt
+      :ranked       ranked
+      :by-col       by-col
+      :warnings     warns})))
+
+;; ---------- RFC #4 Option A: AST Synthesis, Interval Simplifier & Two-Pass Verify Filter ----------
+
+(defn bucket-filter->expr
+  "Synthesizes a midpoint-cutpoint `:expr` clause from a crunched column.
+   Returns `r/ok {:col :mode :target-bucket :clause :dof-cost :threshold :warnings}`
+   or `r/err` on insufficient buckets (K < 2) or invalid mode."
+  [col-kw mode crunch-res]
+  (cond
+    (not (contains? #{:exclude-worst :keep-top} mode))
+    (r/err :invalid-prune-mode :mode
+           (str "Unsupported prune mode: " (pr-str mode) " (expected :exclude-worst or :keep-top)"))
+
+    (or (nil? crunch-res) (not= :crunch/ok (first (:status crunch-res))) (< (long (or (:k crunch-res) 0)) 2))
+    (r/err :insufficient-buckets :buckets
+           (str "Cannot synthesize filter for " (name col-kw) ": insufficient distinct buckets ("
+                (pr-str (second (:status crunch-res))) ")"))
+
+    :else
+    (let [k      (long (:k crunch-res))
+          cuts   (:cutpoints crunch-res)
+          b      (long (if (= :exclude-worst mode)
+                         (:worst-bucket crunch-res)
+                         (:best-bucket crunch-res)))
+          last-b (dec k)
+          [clause dof-cost thr interior?]
+          (if (= :exclude-worst mode)
+            (cond
+              (= b 0)      [[:gt col-kw (double (nth cuts 0))] 1 (double (nth cuts 0)) false]
+              (= b last-b) [[:lt col-kw (double (nth cuts (dec last-b)))] 1 (double (nth cuts (dec last-b))) false]
+              :else        [[:or [:lt col-kw (double (nth cuts (dec b)))]
+                                 [:gt col-kw (double (nth cuts b))]]
+                            2 nil true])
+            (cond
+              (= b 0)      [[:lt col-kw (double (nth cuts 0))] 1 (double (nth cuts 0)) false]
+              (= b last-b) [[:gt col-kw (double (nth cuts (dec last-b)))] 1 (double (nth cuts (dec last-b))) false]
+              :else        [[:and [:gt col-kw (double (nth cuts (dec b)))]
+                                  [:lt col-kw (double (nth cuts b))]]
+                            2 nil true]))
+          warns  (if interior?
+                   [(r/warn :two-sided-range-overfit
+                            (str "TWO-SIDED INTERIOR FILTER (" (name col-kw) " B" (inc b) "): costs 2 DoF and risks interior curve-fitting.")
+                            {:col col-kw :bucket b :mode mode})]
+                   [])]
+      (r/ok {:col           col-kw
+             :mode          mode
+             :target-bucket b
+             :clause        clause
+             :dof-cost      dof-cost
+             :threshold     thr
+             :interior?     interior?
+             :warnings      warns}))))
+
+(defn- flatten-and [expr]
+  (if (and (vector? expr) (= :and (first expr)))
+    (mapcat flatten-and (rest expr))
+    [expr]))
+
+(defn- bound-op? [clause]
+  (and (vector? clause)
+       (= 3 (count clause))
+       (contains? #{:gt :gte :lt :lte} (first clause))
+       (keyword? (second clause))
+       (number? (nth clause 2))))
+
+(defn- tighter-lower [[op1 v1 :as b1] [op2 v2 :as b2]]
+  (let [d1 (double v1) d2 (double v2)]
+    (cond
+      (> d1 d2) b1
+      (< d1 d2) b2
+      (= op1 :gt) b1
+      :else b2)))
+
+(defn- tighter-upper [[op1 v1 :as b1] [op2 v2 :as b2]]
+  (let [d1 (double v1) d2 (double v2)]
+    (cond
+      (< d1 d2) b1
+      (> d1 d2) b2
+      (= op1 :lt) b1
+      :else b2)))
+
+(defn- interval-contradiction? [[l-op l-val] [u-op u-val]]
+  (let [dl (double l-val) du (double u-val)]
+    (or (> dl du)
+        (and (<= (cpp/fabs (- dl du)) 1e-12)
+             (not (and (= l-op :gte) (= u-op :lte)))))))
+
+(defn simplify-and-clauses
+  "Flattens and simplifies single-column bounds (tightening redundant bounds and
+   rejecting contradictions via `r/err :contradictory-filter-bounds`)."
+  [clauses]
+  (let [flat   (vec (mapcat flatten-and clauses))
+        bounds (filter bound-op? flat)
+        others (vec (distinct (remove bound-op? flat)))
+        grouped
+        (reduce
+         (fn [acc [op col v]]
+           (if (contains? #{:gt :gte} op)
+             (update-in acc [col :lower] #(if % (tighter-lower % [op (double v)]) [op (double v)]))
+             (update-in acc [col :upper] #(if % (tighter-upper % [op (double v)]) [op (double v)]))))
+         {}
+         bounds)
+        contradictions
+        (vec (for [[col {:keys [lower upper]}] grouped
+                   :when (and lower upper (interval-contradiction? lower upper))]
+               {:col col :lower lower :upper upper}))]
+    (if (seq contradictions)
+      (r/err :contradictory-filter-bounds :buy
+             (str "Contradictory filter bounds: " (pr-str contradictions)))
+      (let [merged-bounds
+            (mapcat (fn [[col {:keys [lower upper]}]]
+                      (cond-> []
+                        lower (conj [(first lower) col (second lower)])
+                        upper (conj [(first upper) col (second upper)])))
+                    (sort-by (comp name key) grouped))
+            all-clauses (vec (concat others merged-bounds))]
+        (r/ok {:clauses all-clauses
+               :dof     (count all-clauses)})))))
+
+(defn synthesize-filter-expr
+  "Desugars `spec` via `bt/strategy->expr`, conjoins `clause`, simplifies redundant
+   bounds, and returns `r/ok {:spec ... :entry-filter-dof ...}` or `r/err ...`."
+  [spec clause]
+  (let [base-spec (bt/strategy->expr spec)
+        nested?   (map? (:strategy base-spec))
+        existing  (if nested?
+                    (get-in base-spec [:strategy :buy])
+                    (:buy base-spec))
+        raw-list  (if (or (nil? existing) (= existing [:always]))
+                    [clause]
+                    (concat (flatten-and existing) [clause]))]
+    (r/rmap (simplify-and-clauses raw-list)
+            (fn [{:keys [clauses dof]}]
+              (let [new-buy (if (= 1 (count clauses))
+                              (first clauses)
+                              (into [:and] clauses))
+                    spec'   (if nested?
+                              (assoc-in base-spec [:strategy :buy] new-buy)
+                              (assoc base-spec :buy new-buy))]
+                {:spec             spec'
+                 :buy              new-buy
+                 :entry-filter-dof dof})))))
+
+(defn- summarize-trade-subset [trs]
+  (let [n      (count trs)
+        {:keys [kpis]} (bt/finalize-trade-metrics trs)
+        tot    (reduce + 0.0 (map #(double (or (:pnl %) 0.0)) trs))
+        avg    (when (pos? n) (/ tot (double n)))]
+    {:count        n
+     :total-pnl    tot
+     :avg-pnl      avg
+     :win-rate-pct (:win-rate-pct kpis)
+     :total-r      (:total-r kpis)
+     :avg-r        (:avg-r kpis)}))
+
+(defn- evaluate-threshold-cliff
+  "Tests ±10% IQR perturbation around a single-threshold filter clause.
+   Emits `[:cliff/skipped :zero-iqr]` when IQR == 0."
+  [closed col-kw clause thr base-pnl exact-pnl]
+  (if (nil? thr)
+    [[:cliff/skipped :two-sided-clause] []]
+    (let [vals (vec (keep (fn [tr]
+                            (let [v (get-in tr [:features col-kw])]
+                              (when (and (some? v) (m/finite-num? v)) (double v))))
+                          closed))
+          q25  (bt/percentile vals 0.25)
+          q75  (bt/percentile vals 0.75)
+          iqr  (if (and q25 q75) (- (double q75) (double q25)) 0.0)]
+      (if (<= iqr 1e-12)
+        [[:cliff/skipped :zero-iqr] []]
+        (let [op        (first clause)
+              step      (* 0.10 iqr)
+              thr-minus (- (double thr) step)
+              thr-plus  (+ (double thr) step)
+              pnl-at    (fn [t-val]
+                          (let [cl [op col-kw t-val]
+                                kt (filter #(bt/eval-expr cl (or (:features %) {})) closed)]
+                            (reduce + 0.0 (map #(double (or (:pnl %) 0.0)) kt))))
+              p-minus   (pnl-at thr-minus)
+              p-plus    (pnl-at thr-plus)
+              d-exact   (- (double exact-pnl) (double base-pnl))
+              d-minus   (- p-minus (double base-pnl))
+              d-plus    (- p-plus (double base-pnl))
+              spread    (max (cpp/fabs (- p-minus (double exact-pnl)))
+                             (cpp/fabs (- p-plus (double exact-pnl))))
+              cliff?    (and (> (cpp/fabs d-exact) 1e-6)
+                             (or (neg? (* d-exact d-minus))
+                                 (neg? (* d-exact d-plus))
+                                 (> spread (* 0.50 (cpp/fabs d-exact)))))
+              info      {:iqr       iqr
+                         :thr-minus thr-minus
+                         :thr-exact (double thr)
+                         :thr-plus  thr-plus
+                         :pnl-minus p-minus
+                         :pnl-exact (double exact-pnl)
+                         :pnl-plus  p-plus}]
+          (if cliff?
+            [[:cliff/detected info]
+             [(r/warn :filter-threshold-cliff
+                      (format "THRESHOLD CLIFF ({}): ±10% IQR shift around {:.4f} swings PnL ({:+.2f} / {:+.2f} / {:+.2f})."
+                              (name col-kw) (double thr) p-minus (double exact-pnl) p-plus)
+                      info)]]
+            [[:cliff/ok info] []]))))))
+
+(defn preview-bucket-filter
+  "Stage 1 instant O(T) post-hoc filter preview evaluated strictly via `bt/eval-expr`
+   over trade `:features` (Law #23a). Returns `r/ok` or `r/err`."
+  [closed-trades col-kw mode crunch-res]
+  (r/rbind (bucket-filter->expr col-kw mode crunch-res)
+           (fn [{:keys [clause dof-cost threshold target-bucket warnings]}]
+             (let [closed  (closed-trades-of closed-trades)
+                   indexed (map-indexed vector closed)
+                   kept    (vec (filter (fn [[_ tr]] (bt/eval-expr clause (or (:features tr) {}))) indexed))
+                   pruned  (vec (remove (fn [[_ tr]] (bt/eval-expr clause (or (:features tr) {}))) indexed))
+                   valid-trs (vec (filter (fn [tr]
+                                            (let [v (get-in tr [:features col-kw])]
+                                              (and (some? v) (m/finite-num? v))))
+                                          closed))
+                   before-all   (summarize-trade-subset closed)
+                   before-valid (summarize-trade-subset valid-trs)
+                   after-s      (summarize-trade-subset (mapv second kept))
+                   [cliff-tag cliff-w] (evaluate-threshold-cliff closed col-kw clause threshold
+                                                                 (:total-pnl before-valid) (:total-pnl after-s))
+                   merged-w (-> (:warnings crunch-res)
+                                (r/merge-warnings warnings)
+                                (r/merge-warnings cliff-w))]
+               (r/ok {:col           col-kw
+                      :mode          mode
+                      :target-bucket target-bucket
+                      :clause        clause
+                      :dof-cost      dof-cost
+                      :before        before-all
+                      :before-valid  before-valid
+                      :after         after-s
+                      :delta-count   (- (:count after-s) (:count before-all))
+                      :delta-pnl     (- (double (:total-pnl after-s)) (double (:total-pnl before-all)))
+                      :delta-avg-r   (when (and (:avg-r after-s) (:avg-r before-all))
+                                       (- (double (:avg-r after-s)) (double (:avg-r before-all))))
+                      :kept-indices  (mapv first kept)
+                      :pruned-indices (mapv first pruned)
+                      :cliff-check   cliff-tag
+                      :warnings      merged-w})))))
+
+(defn- spec->bt-params [spec]
+  (if (map? (:strategy spec))
+    (let [smap (:strategy spec)]
+      (merge (:execution spec)
+             {:strategy (:name smap)}
+             (select-keys smap [:buy :sell :max-entries-per-day])
+             (:params smap)))
+    spec))
+
+(defn verify-bucket-filter
+  "Stage 3 stateful Shortcut-vs-Reality Diff (RFC #4 Option A, Law #23c).
+   100% stateless in `plumbline.core.features` (caching lives strictly in Studio).
+   Accepts optional 7-arity `backtest-fn` (defaults to `bt/run-backtest`)."
+  ([spec candle-series fx-rate-fn col-kw mode crunch-res]
+   (verify-bucket-filter bt/run-backtest spec candle-series fx-rate-fn col-kw mode crunch-res))
+  ([backtest-fn spec candle-series fx-rate-fn col-kw mode crunch-res]
+   (r/rbind
+    (bucket-filter->expr col-kw mode crunch-res)
+    (fn [{:keys [clause warnings]}]
+      (r/rbind
+       (synthesize-filter-expr spec clause)
+       (fn [{synth-spec :spec :keys [entry-filter-dof buy]}]
+         (r/rbind
+          (backtest-fn (spec->bt-params spec) candle-series fx-rate-fn)
+          (fn [base-res]
+            (let [base-closed (closed-trades-of (:trades base-res))]
+              (r/rbind
+               (preview-bucket-filter base-closed col-kw mode crunch-res)
+               (fn [prev-res]
+                 (r/rbind
+                  (backtest-fn (spec->bt-params synth-spec) candle-series fx-rate-fn)
+                  (fn [ver-res]
+                    (let [ver-closed (closed-trades-of (:trades ver-res))
+                          base-sum   (summarize-trade-subset base-closed)
+                          proj-sum   (:after prev-res)
+                          ver-sum    (summarize-trade-subset ver-closed)
+                          unlocked   (- (long (:count ver-sum)) (long (:count proj-sum)))
+                          d-pnl-base (- (double (:total-pnl ver-sum)) (double (:total-pnl base-sum)))
+                          d-pnl-proj (- (double (:total-pnl ver-sum)) (double (:total-pnl proj-sum)))
+                          d-r-base   (when (and (:avg-r ver-sum) (:avg-r base-sum))
+                                       (- (double (:avg-r ver-sum)) (double (:avg-r base-sum))))
+                          d-r-proj   (when (and (:avg-r ver-sum) (:avg-r proj-sum))
+                                       (- (double (:avg-r ver-sum)) (double (:avg-r proj-sum))))
+                          d-dd-base  (- (double (or (get-in ver-res [:kpis :max-drawdown-pct]) 0.0))
+                                        (double (or (get-in base-res [:kpis :max-drawdown-pct]) 0.0)))
+                          diverged?  (or (not (zero? unlocked))
+                                         (> (cpp/fabs d-pnl-proj) 1e-4))
+                          extra-w    (cond-> []
+                                       diverged?
+                                       (conj (r/warn :filter-path-divergence
+                                                     (format "SHORTCUT VS REALITY: stateful re-run differed by {:+d} trade(s) and {:+.2f} PnL vs post-hoc preview."
+                                                             unlocked d-pnl-proj)
+                                                     {:unlocked-trade-delta unlocked
+                                                      :delta-pnl-vs-proj    d-pnl-proj}))
+
+                                       (< (long (:count ver-sum)) (* 20 (max 1 (long entry-filter-dof))))
+                                       (conj (r/warn :low-trades-per-dof
+                                                     (format "LOW TRADES/DOF: {} verified trades for {} filter clause(s) (< 20 trades/DoF)."
+                                                             (long (:count ver-sum)) (long entry-filter-dof))
+                                                     {:verified-trades (:count ver-sum)
+                                                      :entry-filter-dof entry-filter-dof}))
+
+                                       (> (long entry-filter-dof) 3)
+                                       (conj (r/warn :filter-stacking-warning
+                                                     (format "FILTER STACKING: {} entry clauses stacked (> 3 DoF guardrail)."
+                                                             (long entry-filter-dof))
+                                                     {:entry-filter-dof entry-filter-dof})))
+                          all-w      (-> (:warnings prev-res)
+                                         (r/merge-warnings warnings)
+                                         (r/merge-warnings (:warnings ver-res))
+                                         (r/merge-warnings extra-w))]
+                      (r/ok {:col              col-kw
+                             :mode             mode
+                             :clause           clause
+                             :buy              buy
+                             :synthesized-spec synth-spec
+                             :entry-filter-dof entry-filter-dof
+                             :baseline         (assoc base-sum :kpis (:kpis base-res))
+                             :projected        proj-sum
+                             :verified         (assoc ver-sum :kpis (:kpis ver-res) :trades (:trades ver-res))
+                             :diff             {:unlocked-trade-delta unlocked
+                                                :delta-pnl-vs-base    d-pnl-base
+                                                :delta-pnl-vs-proj    d-pnl-proj
+                                                :delta-avg-r-vs-base  d-r-base
+                                                :delta-avg-r-vs-proj  d-r-proj
+                                                :delta-dd-vs-base     d-dd-base}
+                             :cliff-check      (:cliff-check prev-res)
+                             :warnings         all-w})))))))))))))))
+
+;; ---------- Executable Algebraic Law Checkers (Laws #19-#24 & #23a-#23c) ----------
+
+(defn check-o9-orb-laws
+  "Checks Laws #20 (no naked stops when :stop is :or-low/:or-mid) and #21 (buy/sell
+   :features bit-identity) on a backtest result map."
+  [{:keys [trades risk]}]
+  (let [stop-tag (first (or (:stop risk) [:none]))
+        buys     (vec (filter #(= :buy (:side %)) trades))
+        sells    (vec (filter #(= :sell (:side %)) trades))
+        naked?   (and (contains? #{:or-low :or-mid} stop-tag)
+                      (some #(nil? (:stop-px %)) buys))
+        ;; Pair each sell with its opening buy by :entry-bar-idx
+        buy-by-i (into {} (map (fn [b] [(:entry-bar-idx b) b]) buys))
+        feat-mis (some (fn [s]
+                         (when-let [b (get buy-by-i (:entry-bar-idx s))]
+                           (not= (:features b) (:features s))))
+                       sells)
+        fails    (cond-> []
+                   naked?   (conj :law20-naked-structural-stop)
+                   feat-mis (conj :law21-buy-sell-features-mismatch))]
+    {:ok? (empty? fails) :failures fails}))
+
+(defn check-o9-cruncher-laws
+  "Checks Law #22 (partition conservation, zero dropped/duplicated indices, strict
+   tie-safe separation max(B_b) < min(B_{b+1}), bounded crunch-score in [0, 1]) on a
+   `crunch-column` result map."
+  [crunch-res closed-trades]
+  (let [closed    (closed-trades-of closed-trades)
+        n-closed  (count closed)
+        n-valid   (long (:valid-count crunch-res))
+        n-miss    (long (:missing-count crunch-res))
+        bs        (vec (:buckets crunch-res))
+        b-counts  (reduce + 0 (map #(long (:count %)) bs))
+        all-idxs  (vec (mapcat :trade-indices bs))
+        uniq-idxs (count (set all-idxs))
+        ok-st?    (= :crunch/ok (first (:status crunch-res)))
+        sep-ok?   (if (and ok-st? (>= (count bs) 2))
+                    (every? (fn [i]
+                              (< (double (:max-val (nth bs i)))
+                                 (double (:min-val (nth bs (inc i))))))
+                            (range (dec (count bs))))
+                    true)
+        valid-pnl (reduce + 0.0
+                          (keep (fn [tr]
+                                  (let [v (get-in tr [:features (:col crunch-res)])]
+                                    (when (and (some? v) (m/finite-num? v))
+                                      (double (or (:pnl tr) 0.0)))))
+                                closed))
+        b-pnl     (reduce + 0.0 (map #(double (:total-pnl %)) bs))
+        score     (double (or (:crunch-score crunch-res) 0.0))
+        fails     (cond-> []
+                    (not= (+ n-valid n-miss) n-closed)
+                    (conj :law22-valid-missing-conservation)
+
+                    (not= b-counts n-valid)
+                    (conj :law22-bucket-count-conservation)
+
+                    (not= (count all-idxs) uniq-idxs)
+                    (conj :law22-duplicate-trade-indices)
+
+                    (not sep-ok?)
+                    (conj :law22-tie-separation-violated)
+
+                    (> (cpp/fabs (- b-pnl valid-pnl)) 1e-6)
+                    (conj :law22-bucket-pnl-conservation)
+
+                    (not (and (m/finite-num? score) (<= 0.0 score 1.0)))
+                    (conj :law22-score-out-of-bounds))]
+    {:ok? (empty? fails) :failures fails}))

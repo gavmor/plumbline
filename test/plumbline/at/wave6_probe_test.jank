@@ -1,0 +1,571 @@
+(ns plumbline.at.wave6-probe-test
+  "GOOS blind :wip acceptance probes for Wave 6 (O9):
+   - ORB strategy selection, bounded controls, and Day-0 honesty
+   - Multi-day local CSV ORB execution
+   - ORB structural stops (OR Low / OR Mid) with 1R sizing
+   - Column Cruncher (O9) discovery, ranking, bucket breakdown & guardrails
+   - Tail prune (Exclude Worst / Keep Top), synthesized :expr AST, Verify Filter & Clear Filter
+   - Degenerate-input disabled affordances & anti-NaN guardrails
+
+   These probes express the aspirational trader-facing domain UX before Wave 6
+   is implemented. Running against the current Studio binary is expected to
+   report structured :wip-fail (RED) diagnostics with live :visible widgets."
+  (:require [clojure.string :as str]
+            [kit.test-driver :as td]
+            [plumbline.at.facade :as at]))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic Multi-Session Intraday ORB Fixture
+;; ---------------------------------------------------------------------------
+
+(defn- pad2 [n]
+  (if (< n 10) (str "0" n) (str n)))
+
+(defn- fmt-bar-line [date-str hh mm o h l c v]
+  (str date-str "T" (pad2 hh) ":" (pad2 mm) ":00Z,"
+       o "," h "," l "," c "," v))
+
+(defn- session-bar-times
+  "Generates 5-minute UTC timestamps covering XETR winter hours 08:00Z..16:25Z
+   (09:00..17:25 CET)."
+  []
+  (for [hh (range 8 17)
+        mm (range 0 60 5)
+        :when (or (< hh 16) (<= mm 25))]
+    [hh mm]))
+
+(defn write-two-session-orb-csv!
+  "Writes a deterministic 2-session 5m intraday CSV fixture:
+   - Day 1 (2025-01-14): range-bound 99.50..100.50, closes at 100.00, vol 1000.
+     Must carry :prior/none (nil :gap-pct) and produce 0 ORB gap trades.
+   - Day 2 (2025-01-15): gaps up +2.0% to open at 102.00;
+     15m OR (08:00..08:10Z = 09:00..09:15 CET) forms high=103.00, low=101.50
+     with 3x opening volume (3000);
+     at 08:30Z (09:30 CET) closes above :or-high (103.40) and trends up to 106.50
+     by 15:55Z (16:55 CET) for a clean causal round-trip ORB breakout trade."
+  [path]
+  (let [times (session-bar-times)
+        day1  (map-indexed
+               (fn [idx [hh mm]]
+                 (let [last? (= idx (dec (count times)))
+                       base  (if (even? idx) 99.90 100.10)
+                       close (if last? 100.00 base)]
+                   (fmt-bar-line "2025-01-14" hh mm base 100.40 99.60 close 1000)))
+               times)
+        day2  (map-indexed
+               (fn [idx [hh mm]]
+                 (let [mins-from-open (* idx 5)]
+                   (cond
+                     ;; 15-minute Opening Range: 08:00, 08:05, 08:10Z
+                     (< mins-from-open 15)
+                     (let [o (if (zero? idx) 102.00 102.20)
+                           h (if (= idx 1) 103.00 102.80)
+                           l (if (zero? idx) 101.50 101.80)
+                           c 102.50
+                           v 3000]
+                       (fmt-bar-line "2025-01-15" hh mm o h l c v))
+
+                     ;; Consolidation 08:15..08:25Z (inside OR)
+                     (< mins-from-open 30)
+                     (fmt-bar-line "2025-01-15" hh mm 102.50 102.90 102.10 102.70 1500)
+
+                     ;; Breakout bar at 08:30Z (09:30 CET)
+                     (= mins-from-open 30)
+                     (fmt-bar-line "2025-01-15" hh mm 102.80 103.60 102.70 103.40 2800)
+
+                     ;; Post-breakout uptrend through EOD
+                     :else
+                     (let [step (min 3.0 (* 0.04 (- idx 6)))
+                           o    (+ 103.40 step)
+                           h    (+ o 0.35)
+                           l    (- o 0.15)
+                           c    (+ o 0.10)]
+                       (fmt-bar-line "2025-01-15" hh mm o h l c 1200)))))
+               times)
+        csv   (str "timestamp,open,high,low,close,volume\n"
+                   (str/join "\n" (concat day1 day2))
+                   "\n")]
+    (spit path csv)
+    path))
+
+;; ---------------------------------------------------------------------------
+;; Aspirational Domain-Level Helpers (Wave 6 / O9 Trader Language)
+;; ---------------------------------------------------------------------------
+
+(defn- open-combo-and-pick!
+  "Opens a combo widget by label, captures its live dropdown labels on failure,
+   and clicks the desired option label."
+  [ctx combo-label option-label settle-frames]
+  (at/click! ctx combo-label)
+  (at/step! ctx 1)
+  (let [res (td/click! option-label)]
+    (if (= :ok (first res))
+      (do (at/step! ctx settle-frames)
+          (second res))
+      (let [err-info (second res)
+            vis      (or (:visible err-info) (vec (sort (at/visible-labels ctx))))]
+        ;; Dismiss combo popup by clicking Backtest tab header if possible
+        (td/click! "Backtest")
+        (td/step! 1)
+        (throw (ex-info (str "Combo '" combo-label "' missing option '" option-label "'")
+                        {:kind    :missing-combo-option
+                         :combo   combo-label
+                         :option  option-label
+                         :error   err-info
+                         :visible vis}))))))
+
+(defn select-strategy!
+  "Selects a Backtest strategy (e.g. 'orb') from the Strategy selector."
+  [ctx strategy-label]
+  (open-combo-and-pick! ctx "Strategy" strategy-label 3))
+
+(defn set-or-minutes!
+  "Sets the bounded Opening Range window in minutes via the 'OR Min' control."
+  [ctx mins]
+  (at/type! ctx "OR Min" (str mins))
+  (at/step! ctx 2))
+
+(defn set-min-gap-pct!
+  "Sets the minimum overnight gap percentage threshold via 'Min Gap %'."
+  [ctx gap-pct]
+  (at/type! ctx "Min Gap %" (str gap-pct))
+  (at/step! ctx 2))
+
+(defn set-min-rvol!
+  "Sets the minimum intraday relative volume threshold via 'Min RVOL'."
+  [ctx rvol]
+  (at/type! ctx "Min RVOL" (str rvol))
+  (at/step! ctx 2))
+
+(defn select-structural-stop!
+  "Selects an ORB structural stop ('OR Low' or 'OR Mid') inside Risk Core."
+  [ctx stop-label]
+  (open-combo-and-pick! ctx "Stop" stop-label 3))
+
+(defn open-column-cruncher!
+  "Switches Backtest Lower View to 'Column Cruncher (O9)'."
+  [ctx]
+  (open-combo-and-pick! ctx "Lower View" "Column Cruncher (O9)" 3))
+
+(defn select-crunch-column!
+  "Selects a feature column inside Column Cruncher (O9)."
+  [ctx col-label]
+  (open-combo-and-pick! ctx "Column" col-label 2))
+
+(defn select-crunch-buckets!
+  "Selects bucket count inside Column Cruncher (O9)."
+  [ctx bucket-label]
+  (open-combo-and-pick! ctx "Buckets" bucket-label 2))
+
+(defn exclude-worst-bucket!
+  "Clicks 'Exclude Worst' in Column Cruncher (O9) to preview tail pruning."
+  [ctx]
+  (at/click! ctx "Exclude Worst")
+  (at/step! ctx 3))
+
+(defn keep-top-bucket!
+  "Clicks 'Keep Top' in Column Cruncher (O9) to preview top-regime filtering."
+  [ctx]
+  (at/click! ctx "Keep Top")
+  (at/step! ctx 3))
+
+(defn verify-crunch-filter!
+  "Clicks 'Verify Filter' in Column Cruncher (O9) for Shortcut-vs-Reality Diff."
+  [ctx]
+  (at/click! ctx "Verify Filter")
+  (at/step! ctx 3))
+
+(defn clear-crunch-filter!
+  "Clicks 'Clear Filter' in Column Cruncher (O9) to reset active filter preview."
+  [ctx]
+  (at/click! ctx "Clear Filter")
+  (at/step! ctx 2))
+
+(defn has-label-matching?
+  "True if any visible widget label contains at least one case-insensitive needle."
+  [ctx needles]
+  (boolean (seq (at/visible-labels-matching ctx needles))))
+
+(defn assert-affordance!
+  "Asserts a domain-level predicate on visible UI; throws rich ex-info on miss."
+  [ctx pred? msg]
+  (when-not pred?
+    (throw (ex-info msg
+                    {:kind    :affordance-assertion-failed
+                     :visible (vec (sort (at/visible-labels ctx)))}))))
+
+;; ---------------------------------------------------------------------------
+;; Structured :wip Probe Harness
+;; ---------------------------------------------------------------------------
+
+(defonce probe-results (atom []))
+
+(defn- extract-err-details [e ctx]
+  (let [msg  (or (ex-message e) (str e))
+        data (or (ex-data e) {})
+        vis  (or (:visible data)
+                 (get-in data [:result 1 :visible])
+                 (try (vec (sort (at/visible-labels ctx)))
+                      (catch jank.runtime.object_ref _ [])))
+        code (or (:kind data)
+                 (get-in data [:result 1 :code])
+                 :exception)]
+    {:code    code
+     :message msg
+     :visible vis}))
+
+(defn- run-step!
+  "Runs one named step inside a probe. Captures :pass or :wip-fail without
+   aborting subsequent independent diagnostic steps."
+  [steps-atom ctx step-id expected-desc f]
+  (try
+    (let [val (f)]
+      (swap! steps-atom conj {:step     step-id
+                              :status   :pass
+                              :expected expected-desc
+                              :detail   val})
+      true)
+    (catch jank.runtime.object_ref e
+      (let [details (extract-err-details e ctx)]
+        (swap! steps-atom conj {:step     step-id
+                                :status   :wip-fail
+                                :expected expected-desc
+                                :error    (:message details)
+                                :code     (:code details)
+                                :visible  (:visible details)})
+        false))))
+
+(defn- run-wip-probe!
+  "Launches an isolated headless Studio session, navigates to Backtest, runs
+   the probe function, and records structured :pass / :wip-fail results."
+  [probe-id title scenario-fn]
+  (println (str "\n=== [" probe-id "] " title " ==="))
+  (let [steps (atom [])
+        ctx   (at/start-studio! {:mock? true})]
+    (try
+      (at/open-tab! ctx :backtest)
+      (scenario-fn ctx steps)
+      (finally
+        (at/stop-studio! ctx)))
+    (let [step-list @steps
+          failures  (filter #(= :wip-fail (:status %)) step-list)
+          status    (if (seq failures) :wip-fail :pass)]
+      (swap! probe-results conj {:id     probe-id
+                                 :title  title
+                                 :status status
+                                 :steps  step-list})
+      (doseq [s step-list]
+        (if (= :pass (:status s))
+          (println (str "  [PASS]     " (:step s) " — " (:expected s)))
+          (do
+            (println (str "  [WIP-RED]  " (:step s) " — " (:expected s)))
+            (println (str "             Error:   " (:error s)))
+            (println (str "             Visible: " (pr-str (:visible s)))))))
+      status)))
+
+;; ---------------------------------------------------------------------------
+;; Probe 1: ORB Strategy Selection, Bounded Controls & Day-0 Honesty
+;; ---------------------------------------------------------------------------
+
+(defn probe-1-orb-strategy-and-controls! []
+  (run-wip-probe!
+   "P1"
+   "ORB Strategy Selection, Bounded Controls & Day-0 Single-Session Honesty"
+   (fn [ctx steps]
+     (run-step! steps ctx "P1.1-select-orb-strategy"
+                "Strategy dropdown offers 'orb' for Opening Range Breakout"
+                (fn []
+                  (select-strategy! ctx "orb")
+                  :selected-orb))
+
+     (run-step! steps ctx "P1.2-bounded-or-min-control"
+                "Bounded 'OR Min' control appears when configuring ORB"
+                (fn []
+                  (set-or-minutes! ctx 15)
+                  :or-min-set))
+
+     (run-step! steps ctx "P1.3-gap-and-rvol-controls"
+                "'Min Gap %' and 'Min RVOL' filter controls appear for ORB"
+                (fn []
+                  (set-min-gap-pct! ctx 1.0)
+                  (set-min-rvol! ctx 1.5)
+                  :orb-filters-set))
+
+     (run-step! steps ctx "P1.4-day0-single-session-honesty"
+                "Single-session Day-0 sample shows honest no-prior-session / 0 fake gap trades feedback"
+                (fn []
+                  (assert-affordance!
+                   ctx
+                   (has-label-matching? ctx ["prior session" "day 0" "single session"
+                                             "no prior" "gap unavailable" "0 trades"])
+                   "Expected honest Day-0 single-session ORB status/warning (no fake gap trades)")
+                  :day0-honest)))))
+
+;; ---------------------------------------------------------------------------
+;; Probe 2: Multi-Day Local CSV ORB Execution
+;; ---------------------------------------------------------------------------
+
+(defn probe-2-multiday-local-csv-orb! []
+  (let [csv-path (str "/tmp/plumbline-wave6-2day-intraday.csv")]
+    (write-two-session-orb-csv! csv-path)
+    (run-wip-probe!
+     "P2"
+     "Multi-Day Local CSV ORB Execution (Day-1 Honest, Day-2 +2% Gap Breakout)"
+     (fn [ctx steps]
+       (run-step! steps ctx "P2.1-load-2day-orb-csv"
+                  "Load deterministic 2-session 5m intraday gap+ORB CSV via Local CSV loader"
+                  (fn []
+                    (at/load-local-file! ctx csv-path)
+                    (assert-affordance!
+                     ctx
+                     (has-label-matching? ctx ["plumbline-wave6-2day-intraday" "loaded 204 local bars" "use live data"])
+                     "Expected Backtest to confirm loaded 2-session local CSV dataset")
+                    {:csv-loaded true
+                     :matching   (at/visible-labels-matching ctx ["csv" "local" "bars" "trades" "error" "use live"])}))
+
+       (let [orb-ok? (run-step! steps ctx "P2.2-configure-orb-on-multiday-csv"
+                                "Select Strategy 'orb' and set OR Min=15, Min Gap %=1.0, Min RVOL=1.5"
+                                (fn []
+                                  (select-strategy! ctx "orb")
+                                  (set-or-minutes! ctx 15)
+                                  (set-min-gap-pct! ctx 1.0)
+                                  (set-min-rvol! ctx 1.5)
+                                  :orb-configured))]
+
+         (run-step! steps ctx "P2.3-day2-orb-trade-and-day1-honesty"
+                    "Trade Log / summary reflects causal Day-2 ORB breakout trade and 0 Day-1 trades"
+                    (fn []
+                      (at/select-lower-view! ctx "Trade Log")
+                      (assert-affordance!
+                       ctx
+                       (and orb-ok?
+                            (has-label-matching? ctx ["2025-01-15" "inspect #1"])
+                            (not (has-label-matching? ctx ["2025-01-14"])))
+                       "Cannot verify causal Day-2 ORB breakout trade: Strategy 'orb' is unavailable (Trade Log currently reflects default sma-crossover)")
+                      :day2-orb-verified)))))))
+
+;; ---------------------------------------------------------------------------
+;; Probe 3: ORB Structural Stops (OR Low / OR Mid) & 1R Sizing
+;; ---------------------------------------------------------------------------
+
+(defn probe-3-orb-structural-stops! []
+  (run-wip-probe!
+   "P3"
+   "ORB Structural Stops (OR Low / OR Mid) in Risk Core with 1R Sizing"
+   (fn [ctx steps]
+     (run-step! steps ctx "P3.1-open-risk-core"
+                "Open Risk Core drawer on Backtest tab"
+                (fn []
+                  (at/toggle-risk-core! ctx)
+                  (assert-affordance!
+                   ctx
+                   (and (contains? (at/visible-labels ctx) "Stop")
+                        (contains? (at/visible-labels ctx) "Sizing"))
+                   "Expected Stop and Sizing controls inside Risk Core")
+                  :risk-core-open))
+
+     (run-step! steps ctx "P3.2-select-or-low-stop"
+                "Stop dropdown includes structural 'OR Low' option"
+                (fn []
+                  (select-structural-stop! ctx "OR Low")
+                  :or-low-selected))
+
+     (run-step! steps ctx "P3.3-no-numeric-stop-input-and-1r-sizing"
+                "Numeric stop-value & Phantom ATR inputs are hidden for 'OR Low' and 'Risk % (1R)' summary pill shows OR Low + DoF"
+                (fn []
+                  (at/select-risk-sizing! ctx "Risk % (1R)")
+                  (assert-affordance!
+                   ctx
+                   (not (has-label-matching? ctx ["stop %" "atr mult" "stop value" "phantom atr"]))
+                   "Expected numeric stop-value and Phantom ATR inputs to hide when structural 'OR Low' stop is active")
+                  (assert-affordance!
+                   ctx
+                   (and (has-label-matching? ctx ["or low"])
+                        (has-label-matching? ctx ["dof"])
+                        (not (has-label-matching? ctx ["phantom"])))
+                   "Expected Risk Core summary pill to reflect 'OR Low' with DoF (not Phantom ATR fallback)")
+                  :or-low-1r-ok))
+
+     (run-step! steps ctx "P3.4-select-or-mid-stop"
+                "Stop dropdown also includes structural 'OR Mid' option and updates summary pill"
+                (fn []
+                  (select-structural-stop! ctx "OR Mid")
+                  (assert-affordance!
+                   ctx
+                   (has-label-matching? ctx ["or mid"])
+                   "Expected Risk Core summary pill to reflect 'OR Mid'")
+                  :or-mid-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; Probe 4: Column Cruncher (O9) Discovery, Ranking & Anti-Overfitting Warnings
+;; ---------------------------------------------------------------------------
+
+(defn probe-4-column-cruncher-discovery! []
+  (run-wip-probe!
+   "P4"
+   "Column Cruncher (O9) Discovery, Ranked Columns, Bucket Breakdown & Guardrails"
+   (fn [ctx steps]
+     (run-step! steps ctx "P4.1-open-column-cruncher-lower-view"
+                "Lower View dropdown includes 'Column Cruncher (O9)'"
+                (fn []
+                  (open-column-cruncher! ctx)
+                  :cruncher-open))
+
+     (run-step! steps ctx "P4.2-column-and-buckets-controls"
+                "'Column' and 'Buckets' selectors are visible and interactive"
+                (fn []
+                  (assert-affordance!
+                   ctx
+                   (and (contains? (at/visible-labels ctx) "Column")
+                        (contains? (at/visible-labels ctx) "Buckets"))
+                   "Expected 'Column' and 'Buckets' selectors inside Column Cruncher (O9)")
+                  (select-crunch-buckets! ctx "4")
+                  :controls-ok))
+
+     (run-step! steps ctx "P4.3-ranked-columns-and-bucket-table"
+                "Ranked columns table and bucket breakdown chart/table render"
+                (fn []
+                  (assert-affordance!
+                   ctx
+                   (and (has-label-matching? ctx ["ranked" "column" "spread" "monotonic" "score"])
+                        (has-label-matching? ctx ["bucket" "b1" "q1" "expectancy" "avg r" "trades"]))
+                   "Expected ranked entry-feature columns table and per-bucket breakdown")
+                  :tables-visible))
+
+     (run-step! steps ctx "P4.4-anti-overfitting-warnings"
+                "Visible multiple-testing / in-sample / split-flip anti-overfitting guardrails appear"
+                (fn []
+                  (assert-affordance!
+                   ctx
+                   (has-label-matching? ctx ["in-sample" "multiple-testing" "multiple testing"
+                                             "overfit" "low-n" "split-flip" "caution" "warning"])
+                   "Expected visible anti-overfitting / multiple-testing / in-sample caution banner")
+                  :warnings-visible)))))
+
+;; ---------------------------------------------------------------------------
+;; Probe 5: Tail Prune, AST :expr Rule, Stateful Verify Filter & Clear Filter
+;; ---------------------------------------------------------------------------
+
+(defn probe-5-tail-prune-ast-and-verify! []
+  (run-wip-probe!
+   "P5"
+   "Tail Prune (Exclude Worst / Keep Top), AST :expr Rule, Verify Filter & Clear Filter"
+   (fn [ctx steps]
+     (run-step! steps ctx "P5.1-enter-column-cruncher"
+                "Open Lower View 'Column Cruncher (O9)'"
+                (fn []
+                  (open-column-cruncher! ctx)
+                  :opened))
+
+     (run-step! steps ctx "P5.2-click-exclude-worst"
+                "Click 'Exclude Worst' button to stage a tail-prune filter"
+                (fn []
+                  (exclude-worst-bucket! ctx)
+                  :excluded-worst))
+
+     (run-step! steps ctx "P5.3-before-after-preview-and-ast-expr"
+                "Before vs After delta preview and synthesized declarative :expr AST rule render"
+                (fn []
+                  (assert-affordance!
+                   ctx
+                   (has-label-matching? ctx ["before" "after" "delta" "pruned"])
+                   "Expected 'Before vs After' filter preview summary")
+                  (assert-affordance!
+                   ctx
+                   (has-label-matching? ctx [":expr" "[:and" "[:>" "[:>=" "[:<" "[:<=" "rule"])
+                   "Expected synthesized declarative :expr AST rule string")
+                  :preview-and-ast-ok))
+
+     (run-step! steps ctx "P5.4-verify-filter-stateful-diff"
+                "Click 'Verify Filter' to run stateful Shortcut-vs-Reality Diff"
+                (fn []
+                  (verify-crunch-filter! ctx)
+                  (assert-affordance!
+                   ctx
+                   (has-label-matching? ctx ["verified" "reality" "shortcut" "stateful" "diff"])
+                   "Expected stateful Shortcut-vs-Reality Diff after clicking 'Verify Filter'")
+                  :verified-diff-ok))
+
+     (run-step! steps ctx "P5.5-keep-top-and-clear-filter"
+                "Click 'Keep Top' then 'Clear Filter' to reset filter preview cleanly"
+                (fn []
+                  (keep-top-bucket! ctx)
+                  (clear-crunch-filter! ctx)
+                  (assert-affordance!
+                   ctx
+                   (not (has-label-matching? ctx ["verified stateful" "active filter"]))
+                   "Expected 'Clear Filter' to reset active filter preview and verified diff")
+                  :cleared-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; Probe 6: Degenerate-Input Disabled Affordances & Anti-NaN Guardrails
+;; ---------------------------------------------------------------------------
+
+(defn probe-6-degenerate-input-guardrails! []
+  (run-wip-probe!
+   "P6"
+   "Degenerate-Input Disabled Affordances (All-Missing :gap-pct on Day 0) & Zero-NaN"
+   (fn [ctx steps]
+     (run-step! steps ctx "P6.1-open-cruncher-on-day0"
+                "Open 'Column Cruncher (O9)' on single-session Day-0 data"
+                (fn []
+                  (open-column-cruncher! ctx)
+                  :opened))
+
+     (run-step! steps ctx "P6.2-select-all-missing-gap-pct-column"
+                "Select ':gap-pct' / 'Gap %' column which is all-missing on Day-0 data"
+                (fn []
+                  (select-crunch-column! ctx ":gap-pct")
+                  :selected-gap-pct))
+
+     (run-step! steps ctx "P6.3-disabled-filter-actions-with-clear-reason"
+                "Filter actions are cleanly disabled with a visible insufficient-buckets / all-missing explanation"
+                (fn []
+                  (assert-affordance!
+                   ctx
+                   (has-label-matching? ctx ["insufficient" "missing" "no prior" "unavailable"
+                                             "disabled" "0 valid" "cannot prune"])
+                   "Expected clear visible explanation why filter actions are disabled on degenerate column")
+                  ;; Also check that clicking Exclude Worst does NOT crash or produce NaN
+                  (td/click! "Exclude Worst")
+                  (td/step! 2)
+                  (assert-affordance!
+                   ctx
+                   (not (has-label-matching? ctx ["nan" "inf" "crash" "exception"]))
+                   "Expected zero NaN/Inf/crash strings when interacting with degenerate column")
+                  :degenerate-safe)))))
+
+;; ---------------------------------------------------------------------------
+;; Entry Point
+;; ---------------------------------------------------------------------------
+
+(defn -main [& _args]
+  (reset! probe-results [])
+  (println "======================================================================")
+  (println " Wave 6 (O9) GOOS Blind Acceptance Probes (:wip)")
+  (println " Target: Plumbline Studio (test-driver :null backend)")
+  (println "======================================================================")
+
+  (probe-1-orb-strategy-and-controls!)
+  (probe-2-multiday-local-csv-orb!)
+  (probe-3-orb-structural-stops!)
+  (probe-4-column-cruncher-discovery!)
+  (probe-5-tail-prune-ast-and-verify!)
+  (probe-6-degenerate-input-guardrails!)
+
+  (let [results  @probe-results
+        all-step (mapcat :steps results)
+        n-pass   (count (filter #(= :pass (:status %)) all-step))
+        n-fail   (count (filter #(= :wip-fail (:status %)) all-step))]
+    (println "\n======================================================================")
+    (println " GOOS Wave 6 (O9) Probe Summary")
+    (println "======================================================================")
+    (doseq [p results]
+      (let [pf (count (filter #(= :wip-fail (:status %)) (:steps p)))
+            pp (count (filter #(= :pass (:status %)) (:steps p)))]
+        (println (str "  [" (if (= :pass (:status p)) "PASS   " "WIP-RED") "] "
+                      (:id p) " (" pp " pass, " pf " wip-red) — " (:title p)))))
+    (println (str "\nTotal steps: " (count all-step)
+                  " | PASS: " n-pass
+                  " | WIP-RED: " n-fail))
+    (println "======================================================================")))

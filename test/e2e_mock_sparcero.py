@@ -201,8 +201,8 @@ def main():
     try:
         # 0. Single-sourced kit.scenarios acceptance catalog via compiled APE
         p = run_cli(["scenarios"])
-        assert p.returncode == 0 and "106/106 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
-        print("ok   compiled APE scenarios catalog (106/106 passed)")
+        assert p.returncode == 0 and "116/116 passed" in p.stdout and "FAIL" not in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios catalog (116/116 passed)")
 
         p = run_cli(["scenarios", "--filter", "wave1/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
@@ -224,23 +224,52 @@ def main():
         assert p.returncode == 0 and "10/10 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter wave5/ (10/10 passed)")
 
+        p = run_cli(["scenarios", "--filter", "wave6/"])
+        assert p.returncode == 0 and "10/10 passed" in p.stdout, p.stdout + p.stderr
+        print("ok   compiled APE scenarios --filter wave6/ (10/10 passed)")
+
         p = run_cli(["scenarios", "--filter", "pod/"])
         assert p.returncode == 0 and "24/24 passed" in p.stdout, p.stdout + p.stderr
         print("ok   compiled APE scenarios --filter pod/ (24/24 passed)")
 
         p = run_cli(["scenarios", "--gaps"])
         assert (p.returncode == 0
-                and "Recorded capability gaps (5):" in p.stdout
-                and "Gap #1 " not in p.stdout
-                and "Gap #9 " not in p.stdout
-                and "Gap #14 " not in p.stdout
-                and "Gap #15 " not in p.stdout
-                and "Gap #16 " not in p.stdout
-                and "Gap #17 " not in p.stdout
+                and "Recorded capability gaps (3):" in p.stdout
+                and "Gap #10 " not in p.stdout
+                and "Gap #11 " not in p.stdout
                 and "Gap #18 " not in p.stdout
-                and "Gap #10 " in p.stdout
+                and "Gap #12 " in p.stdout
+                and "Gap #13 " in p.stdout
                 and "Gap #19 " in p.stdout), p.stdout + p.stderr
-        print("ok   compiled APE scenarios --gaps (5 remaining gaps; Gaps #1-#9 & #14-#18 closed)")
+        print("ok   compiled APE scenarios --gaps (3 remaining gaps [12 13 19]; Gaps #1-#11 & #14-#18 closed)")
+
+        # Wave 6 (O9): CLI --strategy orb, --or-minutes, --stop-or, --crunch, --prune-worst, --verify-filter (human + --edn + exit-2)
+        p_o9_txt = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12",
+                            "--crunch", "--crunch-col", "vwap-dist-bps", "--crunch-buckets", "3",
+                            "--prune-worst", "--verify-filter"])
+        assert (p_o9_txt.returncode == 0
+                and "Column Cruncher (O9)" in p_o9_txt.stdout
+                and "Bucket Breakdown" in p_o9_txt.stdout
+                and "Before vs After (In-Sample Shortcut)" in p_o9_txt.stdout
+                and "Verified Stateful Reality" in p_o9_txt.stdout), p_o9_txt.stdout + p_o9_txt.stderr
+        print("ok   Wave 6 (O9) CLI human summaries (Column Cruncher, Before vs After, Verified Stateful Reality)")
+
+        p_o9_edn = run_cli(["backtest", "--strategy", "orb", "--or-minutes", "15", "--stop-or", "low",
+                            "--crunch", "--crunch-buckets", "4", "--prune-worst", "--verify-filter", "--edn"])
+        assert (p_o9_edn.returncode == 0
+                and ":column-buckets" in p_o9_edn.stdout
+                and ":filter-preview" in p_o9_edn.stdout
+                and ":verified-filter" in p_o9_edn.stdout
+                and "[:or-low]" in p_o9_edn.stdout), p_o9_edn.stdout + p_o9_edn.stderr
+        print("ok   Wave 6 (O9) CLI --strategy orb --stop-or low --edn parity")
+
+        p_o9_bad = run_cli(["backtest", "--strategy", "orb", "--or-minutes", "0",
+                            "--stop-or", "low", "--stop-atr", "2.0", "--crunch-buckets", "1"])
+        assert (p_o9_bad.returncode == 2
+                and "conflicting-stop-flags" in p_o9_bad.stderr
+                and "invalid-or-minutes" in p_o9_bad.stderr
+                and "invalid-crunch-buckets" in p_o9_bad.stderr), p_o9_bad.stdout + p_o9_bad.stderr
+        print("ok   Wave 6 (O9) CLI rejects invalid/conflicting ORB & crunch flags with accumulated exit 2 errors")
 
         # Wave 5 (O8): CLI --wfa-is/--wfa-oos, --mc-trials/--mc-seed/--mc-max-dd, --plateau, --regimes, --outlier-stress
         p_o8_txt = run_cli(["backtest", "--strategy", "sma", "--fast", "4", "--slow", "12",

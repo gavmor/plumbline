@@ -8,6 +8,8 @@
             [plumbline.core.excursion-views :as excv]
             [plumbline.core.experiment :as exp]
             [plumbline.core.export :as export]
+            [plumbline.core.feature-views :as fviews]
+            [plumbline.core.features :as feat]
             [plumbline.core.ingest :as ingest]
             [plumbline.core.model :as m]
             [plumbline.core.result :as r]
@@ -148,6 +150,9 @@
    :fast-win         6.0
    :slow-win         18.0
    :z-band           0.006
+   :or-minutes       15.0
+   :min-gap-pct      0.0
+   :min-rvol         0.0
    :fee-bps          5.0
    :slippage-bps     2.0
    :initial-capital  10000.0
@@ -189,6 +194,13 @@
    :bt-mc-result          nil
    :bt-plateau-result     nil
    :bt-o8-err             nil
+   ;; Wave 6 (O9) Column Cruncher state (all caches live strictly in studio.jank)
+   :o9-crunch-col         ":rvol"
+   :o9-crunch-buckets     "4"
+   :o9-filter-mode        nil
+   :o9-filter-preview     nil
+   :o9-verified-filter    nil
+   :o9-err                nil
    ;; Memoized backtest cache
    :bt-cache-key     nil
    :bt-result        nil
@@ -217,6 +229,12 @@
           (contains? #{:live :local} (:data-source st))
           (m/finite-num? (:initial-capital st))
           (pos? (double (:initial-capital st)))
+          (m/finite-num? (:or-minutes st))
+          (<= 5.0 (double (:or-minutes st)) 120.0)
+          (m/finite-num? (:min-gap-pct st))
+          (<= 0.0 (double (:min-gap-pct st)) 10.0)
+          (m/finite-num? (:min-rvol st))
+          (<= 0.0 (double (:min-rvol st)) 5.0)
           (m/finite-num? (:fee-bps st))
           (>= (double (:fee-bps st)) 0.0)
           (m/finite-num? (:slippage-bps st))
@@ -251,6 +269,8 @@
 (def o8-mc-cache (atom nil))
 (def o8-plateau-cache (atom nil))
 (def o8-regime-cache (atom nil))
+(def o9-cruncher-cache (atom nil))
+(def o9-verify-filter-cache (atom nil))
 
 (defn- selected-isin [st]
   (let [s (str/trim (or (:selected-inst st) ""))]
@@ -370,6 +390,41 @@
    (:bt-wfa-result st)
    (:bt-mc-result st)
    (:bt-plateau-result st)])
+
+(defn- parse-o9-col-kw [s]
+  (let [t (str/trim (str (or s ":rvol")))]
+    (keyword (if (str/starts-with? t ":") (subs t 1) t))))
+
+(defn- parse-o9-buckets [s]
+  (let [d (m/parse-double-str (str/trim (str (or s "4"))))]
+    (max 2 (min 10 (long (or d 4))))))
+
+(defn- cached-o9-crunch
+  "1-slot Studio-side cache for stateless `feat/crunch-all-columns` (never inside features.jank)."
+  [bt-res buckets]
+  (let [k   [(:trades bt-res) (long buckets)]
+        cur @o9-cruncher-cache]
+    (if (and cur (= k (:key cur)))
+      (:val cur)
+      (let [v (feat/crunch-all-columns (or (:trades bt-res) []) {:buckets (long buckets)})]
+        (reset! o9-cruncher-cache {:key k :val v})
+        v))))
+
+(defn- cached-o9-verify-filter
+  "1-slot Studio-side cache for stateless `feat/verify-bucket-filter` (never inside features.jank)."
+  [spec cs fx-fn col-kw mode col-res]
+  (let [k   [spec cs col-kw mode (:cutpoints col-res)]
+        cur @o9-verify-filter-cache]
+    (if (and cur (= k (:key cur)))
+      (:val cur)
+      (let [v (feat/verify-bucket-filter spec cs fx-fn col-kw mode col-res)]
+        (reset! o9-verify-filter-cache {:key k :val v})
+        v))))
+
+(defn- cruncher-plot-slice [st]
+  [(:bt-result st)
+   (:o9-crunch-col st)
+   (:o9-crunch-buckets st)])
 
 (defn- push-xy-series! [series-name pts]
   (named-series-clear! series-name)
@@ -542,6 +597,20 @@
             rv  (valv/regimes-stress-view reg)]
         (push-xy-series! "o8-reg-wr" (map vector (:rolling-xs rv) (:rolling-ys rv)))))))
 
+(defn- upload-cruncher-buffers! [st]
+  (doseq [nm ["o9-crunch-bars" "o9-crunch-zero"]]
+    (named-series-clear! nm))
+  (when-let [bt-res (:bt-result st)]
+    (let [b-cnt  (parse-o9-buckets (:o9-crunch-buckets st))
+          col-kw (parse-o9-col-kw (:o9-crunch-col st))
+          all-r  (cached-o9-crunch bt-res b-cnt)
+          col-r  (get-in all-r [:by-col col-kw])
+          bv     (when col-r (fviews/cruncher-buckets-view col-r))]
+      (when (and bv (:ok? bv) (seq (:chart-xs bv)))
+        (push-xy-series! "o9-crunch-bars" (map vector (:chart-xs bv) (:chart-ys bv)))
+        (let [k (double (count (:chart-xs bv)))]
+          (push-xy-series! "o9-crunch-zero" [[0.5 0.0] [(+ k 0.5) 0.0]]))))))
+
 (def plot-watch-key :studio/plot-sync)
 
 (defn uninstall-plot-watch!
@@ -565,7 +634,9 @@
                (when (not= (replay-plot-slice old-st) (replay-plot-slice new-st))
                  (upload-replay-buffers! new-st))
                (when (not= (validation-plot-slice old-st) (validation-plot-slice new-st))
-                 (upload-validation-buffers! new-st)))))
+                 (upload-validation-buffers! new-st))
+               (when (not= (cruncher-plot-slice old-st) (cruncher-plot-slice new-st))
+                 (upload-cruncher-buffers! new-st)))))
 
 ;; ---------- Transport Dispatch ----------
 
@@ -786,8 +857,11 @@
         cs      (current-candle-series st)
         candles (if cs (m/series-candles cs) [])
         risk    (surf/studio-state->risk-map st)
+        or-min  (long (:or-minutes st))
+        mgap    (double (:min-gap-pct st))
+        mrvol   (double (:min-rvol st))
         key-vec [(:strategy st) (:fill-timing st) (long (:fast-win st)) (long (:slow-win st))
-                 (:z-band st) (:fee-bps st) (:slippage-bps st)
+                 (:z-band st) or-min mgap mrvol (:fee-bps st) (:slippage-bps st)
                  (:initial-capital st) (:base-ccy st) (:fx-hedged? st)
                  risk
                  (count candles) (:t-sec (first candles)) (:c (last candles))]]
@@ -804,7 +878,14 @@
                             :strategy        strat
                             :fast-win        (long (:fast-win st))
                             :slow-win        (long (:slow-win st))
-                            :z-band          (:z-band st)}
+                            :z-band          (:z-band st)
+                            :or-minutes      or-min}
+                     (pos? mgap)
+                     (assoc :min-gap-pct (/ mgap 100.0))
+
+                     (pos? mrvol)
+                     (assoc :min-rvol mrvol)
+
                      (= strat :expr)
                      (assoc :buy  [:lt :c [:mul :vwap 0.995]]
                             :sell [:gt :c [:mul :vwap 1.005]]))
@@ -819,6 +900,10 @@
                  :bt-mc-result          nil
                  :bt-plateau-result     nil
                  :bt-o8-err             nil
+                 :o9-filter-mode        nil
+                 :o9-filter-preview     nil
+                 :o9-verified-filter    nil
+                 :o9-err                nil
                  :bt-selected-trade-idx 0)
           (swap! app-state assoc
                  :bt-cache-key key-vec
@@ -1597,7 +1682,9 @@
 
 (defn- studio-bt-spec [st]
   (let [strat (keyword (:strategy st))
-        risk  (surf/studio-state->risk-map st)]
+        risk  (surf/studio-state->risk-map st)
+        mgap  (double (or (:min-gap-pct st) 0.0))
+        mrvol (double (or (:min-rvol st) 0.0))]
     {:execution {:initial-capital (:initial-capital st)
                  :base-ccy        (keyword (:base-ccy st))
                  :fee-bps         (:fee-bps st)
@@ -1606,9 +1693,12 @@
                  :fill-timing     (:fill-timing st)
                  :risk            risk}
      :strategy  (cond-> {:name   strat
-                         :params {:fast-win (long (:fast-win st))
-                                  :slow-win (long (:slow-win st))
-                                  :z-band   (:z-band st)}}
+                         :params (cond-> {:fast-win   (long (:fast-win st))
+                                          :slow-win   (long (:slow-win st))
+                                          :z-band     (:z-band st)
+                                          :or-minutes (long (or (:or-minutes st) 15))}
+                                   (pos? mgap)  (assoc :min-gap-pct (/ mgap 100.0))
+                                   (pos? mrvol) (assoc :min-rvol mrvol))}
                   (= strat :expr)
                   (assoc :buy  [:lt :c [:mul :vwap 0.995]]
                          :sell [:gt :c [:mul :vwap 1.005]]))}))
@@ -1637,15 +1727,15 @@
                        (get-in bt-res [:kpis :trade-count]) " positions)"))
     (when (begin-table-ex "trade-ledger" 10 (max 140.0 (- lower-h 30.0)))
       (ui/table-setup-scroll-freeze! 0 1)
-      (table-setup-col "Time" 94.0)
+      (table-setup-col "Time (UTC)" 142.0)
       (table-setup-col "Side" 42.0)
-      (table-setup-col "Reason" 90.0)
-      (table-setup-col "Qty" 64.0)
-      (table-setup-col "Fill Px" 70.0)
-      (table-setup-col "Real R" 64.0)
-      (table-setup-col "Gap R" 60.0)
-      (table-setup-col "Notl %" 56.0)
-      (table-setup-col "Realized PnL" 86.0)
+      (table-setup-col "Reason" 84.0)
+      (table-setup-col "Qty" 60.0)
+      (table-setup-col "Fill Px" 68.0)
+      (table-setup-col "Real R" 60.0)
+      (table-setup-col "Gap R" 56.0)
+      (table-setup-col "Notl %" 54.0)
+      (table-setup-col "Realized PnL" 82.0)
       (table-setup-col "Replay" 0.0)
       (table-headers-row)
       (ui/with-list-clipper!
@@ -1655,7 +1745,7 @@
           (let [tr   (nth shown i)
                 cidx (when (some? (:pnl tr)) (get closed-idx (:t-sec tr)))]
             (table-next-row)
-            (table-next-col) (text (str (long (:t-sec tr))))
+            (table-next-col) (text (m/epoch-sec->iso-utc (:t-sec tr)))
             (table-next-col) (if (= :buy (:side tr))
                                (text-colored 0.14 0.56 0.30 "BUY")
                                (text-colored 0.78 0.20 0.20 "SELL"))
@@ -2076,6 +2166,146 @@
             (end-table)))))
     (text "Waiting for candle series...")))
 
+(defn- render-column-cruncher-view! [st bt-res lower-h]
+  (let [b-cnt   (parse-o9-buckets (:o9-crunch-buckets st))
+        col-kw  (parse-o9-col-kw (:o9-crunch-col st))
+        all-r   (cached-o9-crunch bt-res b-cnt)
+        col-r   (get-in all-r [:by-col col-kw])
+        bv      (fviews/cruncher-buckets-view col-r)
+        r-rows  (fviews/cruncher-rank-view all-r)
+        prev-r  (:o9-filter-preview st)
+        ver-r   (:o9-verified-filter st)
+        csurf   (surf/cruncher-toolbar-surface st {:ok?             (:ok? bv)
+                                                   :has-filter?     (some? prev-r)
+                                                   :disabled-reason (:disabled-reason bv)})
+        stage!  (fn [mode]
+                  (let [pr (feat/preview-bucket-filter (:trades bt-res) col-kw mode col-r)]
+                    (if (r/ok? pr)
+                      (swap! app-state assoc
+                             :o9-filter-mode     mode
+                             :o9-filter-preview  (second pr)
+                             :o9-verified-filter nil
+                             :o9-err             nil)
+                      (swap! app-state assoc :o9-err (get-in pr [1 :msg])))))
+        verify! (fn []
+                  (when-let [cs (current-candle-series st)]
+                    (let [spec  (studio-bt-spec st)
+                          fx-fn (venue/fx-rate-fn-from-index (current-fx-index st))
+                          mode  (or (:o9-filter-mode st) :exclude-worst)
+                          vr    (cached-o9-verify-filter spec cs fx-fn col-kw mode col-r)]
+                      (if (r/ok? vr)
+                        (swap! app-state assoc
+                               :o9-verified-filter (second vr)
+                               :o9-err             nil)
+                        (swap! app-state assoc :o9-err (get-in vr [1 :msg]))))))]
+    (when-let [{:keys [value]}
+               (ui/render-selection! (surf/control-by-id csurf :o9-crunch-col) {:width 140.0})]
+      (swap! app-state assoc
+             :o9-crunch-col      value
+             :o9-filter-mode     nil
+             :o9-filter-preview  nil
+             :o9-verified-filter nil
+             :o9-err             nil))
+    (same-line)
+    (when-let [{:keys [value]}
+               (ui/render-selection! (surf/control-by-id csurf :o9-crunch-buckets) {:width 70.0})]
+      (swap! app-state assoc
+             :o9-crunch-buckets  value
+             :o9-filter-mode     nil
+             :o9-filter-preview  nil
+             :o9-verified-filter nil
+             :o9-err             nil))
+    (same-line)
+    (when (ui/render-action! (surf/control-by-id csurf :o9-exclude-worst) {:width 108.0})
+      (stage! :exclude-worst))
+    (same-line)
+    (when (ui/render-action! (surf/control-by-id csurf :o9-keep-top) {:width 84.0})
+      (stage! :keep-top))
+    (same-line)
+    (when (ui/render-action! (surf/control-by-id csurf :o9-verify-filter) {:width 96.0})
+      (verify!))
+    (same-line)
+    (when (ui/render-action! (surf/control-by-id csurf :o9-clear-filter) {:width 88.0})
+      (swap! app-state assoc
+             :o9-filter-mode     nil
+             :o9-filter-preview  nil
+             :o9-verified-filter nil
+             :o9-err             nil))
+
+    (let [warns (-> (or (:warnings col-r) [])
+                    (r/merge-warnings (or (:warnings prev-r) []))
+                    (r/merge-warnings (or (:warnings ver-r) [])))]
+      (render-warnings-banner! (take 4 warns)))
+
+    (when-let [err-msg (:o9-err st)]
+      (text-wrapped 0.80 0.25 0.18 (str "Cruncher error: " err-msg)))
+
+    (text-colored 0.16 0.44 0.68
+                  (str "Column Cruncher (" (str col-kw) "): Valid=" (:valid-count bv)
+                       " / Missing=" (:missing-count bv)
+                       " (Closed=" (:closed-count bv) ")"
+                       " | Score=" (:score-str bv)
+                       " | Spearman=" (:spearman-str bv)
+                       " | Welch t=" (:welch-t-str bv)))
+
+    (when-let [pv (fviews/filter-preview-view prev-r ver-r)]
+      (text-wrapped 0.14 0.52 0.28 (:summary-line pv))
+      (text-wrapped 0.16 0.44 0.68 (:rule-line pv))
+      (when (:cliff-line pv)
+        (text-wrapped 0.68 0.42 0.10 (:cliff-line pv)))
+      (when (:verified-line pv)
+        (text-wrapped 0.14 0.56 0.30 (:verified-line pv))
+        (text-wrapped 0.16 0.44 0.68 (:verified-rule pv))))
+
+    (if-not (:ok? bv)
+      (text-wrapped 0.72 0.44 0.08 (or (:disabled-reason bv) "Insufficient buckets."))
+      (let [plot-h (max 110.0 (* 0.36 lower-h))
+            tbl-h  (max 90.0  (* 0.28 lower-h))]
+        (when (begin-plot-axes (str "Bucket Expectancy (" (str col-kw) ")") -1.0 plot-h "Bucket" "Avg R / PnL" false false)
+          (plot-named-bars "o9-crunch-bars" "Bucket Metric" 0.65 0.18 0.54 0.76 0.85)
+          (plot-named-line "o9-crunch-zero" "Zero" 0.55 0.55 0.55 1.2)
+          (end-plot))
+        (when (begin-table-ex "o9-bucket-table" 7 tbl-h)
+          (table-setup-col "Bucket" 96.0)
+          (table-setup-col "Range" 140.0)
+          (table-setup-col "Trades" 54.0)
+          (table-setup-col "Win %" 62.0)
+          (table-setup-col "Avg R" 74.0)
+          (table-setup-col "Total PnL" 84.0)
+          (table-setup-col "Ex-Top-1" 0.0)
+          (table-headers-row)
+          (doseq [{:keys [label range-str count win-rate-str avg-r-str total-pnl-str ex-top-1-str]} (:rows bv)]
+            (table-next-row)
+            (table-next-col) (text label)
+            (table-next-col) (text range-str)
+            (table-next-col) (text (str count))
+            (table-next-col) (text win-rate-str)
+            (table-next-col) (text avg-r-str)
+            (table-next-col) (text total-pnl-str)
+            (table-next-col) (text ex-top-1-str))
+          (end-table))))
+
+    (separator-text "Ranked Entry-Feature Columns")
+    (when (begin-table-ex "o9-ranked-table" 7 (max 96.0 (* 0.32 lower-h)))
+      (table-setup-col "Column" 128.0)
+      (table-setup-col "Score" 58.0)
+      (table-setup-col "Spearman" 72.0)
+      (table-setup-col "Welch t" 68.0)
+      (table-setup-col "Split" 54.0)
+      (table-setup-col "Valid/Miss" 76.0)
+      (table-setup-col "Status" 0.0)
+      (table-headers-row)
+      (doseq [{:keys [col-str score-str spearman-str welch-t-str split-str valid-miss-str status-str]} r-rows]
+        (table-next-row)
+        (table-next-col) (text col-str)
+        (table-next-col) (text score-str)
+        (table-next-col) (text spearman-str)
+        (table-next-col) (text welch-t-str)
+        (table-next-col) (text split-str)
+        (table-next-col) (text valid-miss-str)
+        (table-next-col) (text status-str))
+      (end-table))))
+
 (defn- render-backtest-tab! [st]
   (ensure-backtest!)
   (let [st     @app-state
@@ -2101,9 +2331,12 @@
         (swap! app-state assoc :fill-timing (surf/label->fill-timing value)))
 
       (separator-text "Parameters")
-      (doseq [pid [:bt-fast-win :bt-slow-win :bt-z-band :bt-fee-bps :bt-slippage-bps :bt-capital]]
-        (when-let [{:keys [cmd value]} (ui/render-bounded-numeric! (surf/control-by-id bs pid))]
-          (swap! app-state assoc (:key cmd) value)))
+      (doseq [pid (if (= "orb" (:strategy st))
+                    [:bt-or-minutes :bt-min-gap-pct :bt-min-rvol :bt-fee-bps :bt-slippage-bps :bt-capital]
+                    [:bt-fast-win :bt-slow-win :bt-z-band :bt-fee-bps :bt-slippage-bps :bt-capital])]
+        (when-let [desc (surf/control-by-id bs pid)]
+          (when-let [{:keys [cmd value]} (ui/render-bounded-numeric! desc)]
+            (swap! app-state assoc (:key cmd) value))))
       (doseq [tid [:bt-fx-hedged :bt-show-pipeline]]
         (when-let [{:keys [cmd value]} (ui/render-toggle! (surf/control-by-id bs tid))]
           (swap! app-state assoc (:key cmd) value)))
@@ -2184,12 +2417,13 @@
           (let [lower-h (max 160.0 (- (content-avail-y) 8.0))
                 lv      (or (:bt-lower-view st) "Drawdown")]
             (case lv
-              "Exit Audit"        (render-exit-audit-view! bt-res lower-h)
-              "Trade Log"         (render-trade-log-view! st bs bt-res lower-h)
-              "Stop Ablation"     (render-stop-ablation-view! st lower-h)
-              "Excursion & Sweep" (render-excursion-sweep-view! st bs bt-res lower-h)
-              "Trade Replay"      (render-trade-replay-view! st bs bt-res lower-h)
-              "Validation (O8)"   (render-validation-view! st bs bt-res lower-h)
+              "Exit Audit"           (render-exit-audit-view! bt-res lower-h)
+              "Trade Log"            (render-trade-log-view! st bs bt-res lower-h)
+              "Stop Ablation"        (render-stop-ablation-view! st lower-h)
+              "Excursion & Sweep"    (render-excursion-sweep-view! st bs bt-res lower-h)
+              "Trade Replay"         (render-trade-replay-view! st bs bt-res lower-h)
+              "Validation (O8)"      (render-validation-view! st bs bt-res lower-h)
+              "Column Cruncher (O9)" (render-column-cruncher-view! st bt-res lower-h)
               ;; Default: "Drawdown"
               (when (begin-plot-axes "Drawdown (%)" -1.0 lower-h "UTC Time" "%" true false)
                 (plot-named-line "dd" "Drawdown %" 0.80 0.22 0.22 1.8)

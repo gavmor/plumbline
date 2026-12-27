@@ -1,0 +1,376 @@
+(ns plumbline.core.wave6-scenarios
+  "Wave 6 (O9) single-sourced acceptance scenarios (kit.scenarios):
+   ORB DST-safe session primitives, tagged :opening-range/:prior-session/:rvol-state,
+   [:or-low]/[:or-mid] structural stops, :skipped-invalid-stop safety,
+   causal trade :features conservation, tie-safe Column Cruncher, AST interval-simplifier,
+   strategy->expr Law #23b identity, and two-pass stateful verify-bucket-filter."
+  (:include "cmath")
+  (:require [plumbline.core.backtest :as bt]
+            [plumbline.core.experiment :as exp]
+            [plumbline.core.feature-views :as fviews]
+            [plumbline.core.features :as feat]
+            [plumbline.core.model :as m]
+            [plumbline.core.result :as r]))
+
+(defn- approx= [a b eps]
+  (and (m/finite-num? a) (m/finite-num? b)
+       (<= (cpp/fabs (- (double a) (double b))) (double eps))))
+
+(defn- build-two-session-xetr-5m
+  "Deterministic 2-session XETR 5m series (winter CET = UTC+1, full 09:00..17:30 CET = 103 bars/day):
+   - Day 1 (2025-01-14 08:00..16:30Z = 09:00..17:30 CET): flat around 100.0, vol 1000.
+   - Day 2 (2025-01-15 08:00..16:30Z = 09:00..17:30 CET): gaps +2% to 102.0,
+     15m OR (09:00..09:10 CET) high=103.00 low=101.50 vol=3000 (3x RVOL),
+     breaks above 103.00 at 09:30 CET (minute-of-day 570) and rallies to 106.50."
+  []
+  (let [d1-t0 1736841600.0  ;; 2025-01-14T08:00:00Z = 09:00 CET
+        d2-t0 1736928000.0  ;; 2025-01-15T08:00:00Z = 09:00 CET
+        day1  (mapv (fn [i]
+                      (let [c (if (= i 102) 100.0 (if (even? i) 99.90 100.10))]
+                        {:t-sec (+ d1-t0 (* (double i) 300.0))
+                         :o 100.0 :h 100.40 :l 99.60 :c c :v 1000.0
+                         :currency :EUR :mic :XETR}))
+                    (range 103))
+        day2  (mapv (fn [i]
+                      (let [t (+ d2-t0 (* (double i) 300.0))
+                            m (* i 5)]
+                        (cond
+                          (< m 15) ;; 09:00, 09:05, 09:10 CET (OR forming)
+                          {:t-sec t
+                           :o (if (zero? i) 102.0 102.2)
+                           :h (if (= i 1) 103.0 102.8)
+                           :l (if (zero? i) 101.5 101.8)
+                           :c 102.5 :v 3000.0 :currency :EUR :mic :XETR}
+
+                          (< m 30) ;; 09:15..09:25 CET consolidation inside OR
+                          {:t-sec t :o 102.5 :h 102.9 :l 102.1 :c 102.7 :v 1500.0 :currency :EUR :mic :XETR}
+
+                          (= m 30) ;; 09:30 CET breakout bar
+                          {:t-sec t :o 102.8 :h 103.6 :l 102.7 :c 103.4 :v 2800.0 :currency :EUR :mic :XETR}
+
+                          :else    ;; post-breakout uptrend
+                          (let [o (+ 103.5 (min 3.0 (* 0.04 (- i 6))))]
+                            {:t-sec t :o o :h (+ o 0.35) :l (- o 0.15) :c (+ o 0.10)
+                             :v 1200.0 :currency :EUR :mic :XETR}))))
+                    (range 103))]
+    (into day1 day2)))
+
+(defn- build-oscillating-multi-trade-5m
+  "Deterministic 80-bar oscillating XETR 5m series producing >= 6 closed trades
+   under :sma-crossover {:fast-win 2 :slow-win 4} with distinct :vwap-dist-bps values."
+  []
+  (let [t0 1736841600.0]
+    (mapv (fn [i]
+            (let [phase (mod i 10)
+                  px    (case phase
+                          0 100.0, 1 101.0, 2 103.0, 3 105.0, 4 106.0
+                          5 104.0, 6 101.5, 7 99.0,  8 98.0,  9 99.0)
+                  drift (* 0.08 (double (quot i 10)))
+                  c     (+ px drift)]
+              {:t-sec    (+ t0 (* (double i) 300.0))
+               :o        (- c 0.2)
+               :h        (+ c 0.6)
+               :l        (- c 0.6)
+               :c        c
+               :v        (+ 1000.0 (* 250.0 (double (inc phase))))
+               :currency :EUR
+               :mic      :XETR}))
+          (range 80))))
+
+(defn- build-three-session-rvol-5m
+  "3-session XETR 5m series: Days 1 & 2 have 1000 opening vol, Day 3 surges to 3000 (3.0x RVOL)."
+  []
+  (let [base 1736841600.0]
+    (vec (for [d (range 3)
+               i (range 12)
+               :let [t (+ base (* (double d) 86400.0) (* (double i) 300.0))
+                     v (if (and (= d 2) (zero? i)) 3000.0 1000.0)
+                     p (+ 100.0 (* 0.2 (double i)))]]
+           {:t-sec t :o p :h (+ p 0.5) :l (- p 0.5) :c (+ p 0.1) :v v
+            :currency :EUR :mic :XETR}))))
+
+(defn- build-reentry-and-gap-stop-series
+  "2-session XETR 5m series testing:
+   - Day 1: breakout fills at 103.5 (> or-low 101.5), stops out at 101.5, then breaks out AGAIN same day
+     (blocked by :max-entries-per-day 1); final bar breaks out again (cancelled overnight by :eod-flat).
+   - Day 2: breakout signal at bar 4 followed by adverse gap-open below :or-low on bar 5 (-> :skipped-invalid-stop)."
+  []
+  (let [d1 1736841600.0 ;; 08:00Z = 09:00 CET
+        d2 1736928000.0
+        day1
+        [;; OR 09:00..09:10 CET -> high 103.0, low 101.5
+         {:t-sec (+ d1 0.0)    :o 102.0 :h 102.8 :l 101.5 :c 102.4 :v 1000.0 :currency :EUR :mic :XETR}
+         {:t-sec (+ d1 300.0)  :o 102.4 :h 103.0 :l 101.8 :c 102.5 :v 1000.0 :currency :EUR :mic :XETR}
+         {:t-sec (+ d1 600.0)  :o 102.5 :h 102.9 :l 101.9 :c 102.6 :v 1000.0 :currency :EUR :mic :XETR}
+         ;; Bar 3 (09:15 CET): frozen OR -> breaks above 103.0 -> queues :buy
+         {:t-sec (+ d1 900.0)  :o 102.7 :h 103.5 :l 102.6 :c 103.4 :v 1500.0 :currency :EUR :mic :XETR}
+         ;; Bar 4 (09:20 CET): fills at 103.5, immediately plunges to low 101.0 -> stopped at 101.5
+         {:t-sec (+ d1 1200.0) :o 103.5 :h 103.6 :l 101.0 :c 101.2 :v 1500.0 :currency :EUR :mic :XETR}
+         ;; Bar 5 (09:25 CET): rallies back above 103.0 -> MUST be blocked by max-entries-per-day=1
+         {:t-sec (+ d1 1500.0) :o 101.5 :h 104.0 :l 101.5 :c 103.8 :v 1500.0 :currency :EUR :mic :XETR}
+         ;; Bar 6 (16:25Z = 17:25 CET, near close): stays above 103.0 -> still blocked
+         {:t-sec (+ d1 30300.0) :o 103.8 :h 104.2 :l 103.5 :c 104.0 :v 1500.0 :currency :EUR :mic :XETR}]
+        day2
+        [;; OR 09:00..09:10 CET -> high 105.0, low 104.0
+         {:t-sec (+ d2 0.0)    :o 104.5 :h 105.0 :l 104.0 :c 104.6 :v 1000.0 :currency :EUR :mic :XETR}
+         {:t-sec (+ d2 300.0)  :o 104.6 :h 104.9 :l 104.1 :c 104.7 :v 1000.0 :currency :EUR :mic :XETR}
+         {:t-sec (+ d2 600.0)  :o 104.7 :h 104.9 :l 104.2 :c 104.8 :v 1000.0 :currency :EUR :mic :XETR}
+         ;; Bar 10 (09:15 CET): breaks above 105.0 -> queues :buy
+         {:t-sec (+ d2 900.0)  :o 104.8 :h 105.6 :l 104.7 :c 105.4 :v 1500.0 :currency :EUR :mic :XETR}
+         ;; Bar 11 (09:20 CET): adverse gap open at 103.5 <= or-low (104.0) -> MUST skip with :skipped-invalid-stop
+         {:t-sec (+ d2 1200.0) :o 103.5 :h 104.2 :l 103.2 :c 103.8 :v 1500.0 :currency :EUR :mic :XETR}
+         {:t-sec (+ d2 1500.0) :o 103.8 :h 104.0 :l 103.5 :c 103.7 :v 1000.0 :currency :EUR :mic :XETR}]]
+    (into day1 day2)))
+
+(defn- build-ranked-cruncher-trades
+  "40 closed trades where:
+   - :rvol has a clean monotonic edge across BOTH H1 & H2
+   - :gap-pct flips sign from H1 (+edge) to H2 (-edge) and includes nils
+   - :minute-of-day is orthogonal to PnL (zero monotonic edge)
+   - :or-range-pct is constant/all-tied."
+  []
+  (vec
+   (for [i (range 40)
+         :let [h2?    (>= i 20)
+               r-idx  (mod i 4)
+               rvol   (case r-idx 0 0.6, 1 1.2, 2 2.0, 3 3.2)
+               ;; :gap-pct aligns with PnL in H1 and inverts in H2 -> genuine split flip
+               g-idx  (if h2? (- 3 r-idx) r-idx)
+               gap    (case g-idx 0 -0.01, 1 0.005, 2 0.015, 3 0.03)
+               m-idx  (mod (quot i 4) 4)
+               pnl    (+ (* 40.0 (- rvol 1.3))
+                         (if (even? (quot i 4)) 2.0 -2.0))]]
+     {:side          :sell
+      :t-sec         (+ 1736841600.0 (* (double i) 3600.0))
+      :entry-t-sec   (+ 1736841600.0 (* (double i) 3600.0))
+      :entry-bar-idx i
+      :pnl           pnl
+      :realized-r    (/ pnl 100.0)
+      :features      {:rvol          rvol
+                      :gap-pct       (when-not (= 0 (mod i 10)) gap)
+                      :or-range-pct  0.01 ;; constant/all-tied
+                      :minute-of-day (double (+ 555 (* 15 m-idx)))}})))
+
+(defn build-catalog [{:keys [experiment]}]
+  [;; 1. Opening Range tagged lifecycle & freeze
+   {:name    "wave6/o9-opening-range-tagged-lifecycle-and-freeze"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/set-candles :candles (build-two-session-xetr-5m)}]
+    :expect  (fn [s]
+               (let [bars     (m/series-candles (:candles s))
+                     enriched (into [] (bt/indicator-xf {:or-minutes 15}) bars)
+                     ;; Day 2 starts at idx 103: 103,104,105 are :or/forming; 106..205 are bit-identical :or/frozen
+                     forming? (every? #(and (= :or/forming (first (:opening-range (nth enriched %))))
+                                            (nil? (bt/resolve-bar-field (nth enriched %) :or-high)))
+                                      [103 104 105])
+                     frz106   (:opening-range (nth enriched 106))
+                     frozen?  (and (= :or/frozen (first frz106))
+                                   (approx= 103.0 (:high (second frz106)) 1e-6)
+                                   (approx= 101.5 (:low (second frz106)) 1e-6)
+                                   (every? #(= frz106 (:opening-range (nth enriched %)))
+                                           (range 106 206)))]
+                 (and forming? frozen?)))}
+
+   ;; 2. Declarative ORB :expr executes on multi-day gap breakout & stays honest on Day 0
+   {:name    "wave6/o9-declarative-orb-expr-multiday-and-day0-honesty"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/set-candles :candles (build-two-session-xetr-5m)}
+              {:type :exp/set-strategy
+               :strategy {:name   :expr
+                          :buy    [:and [:gt :gap-pct 0.01]
+                                        [:gte :minute-of-day 570]
+                                        [:lt :minute-of-day 955]
+                                        [:gt :c :or-high]]
+                          :sell   [:gte :minute-of-day 955]
+                          :params {:or-minutes 15}}}
+              {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0}}
+              {:type :exp/run}]
+    :expect  (fn [s]
+               (let [res   (:last-result s)
+                     kpis  (:kpis res)
+                     buys  (filter #(= :buy (:side %)) (:trades res))
+                     sells (filter #(= :sell (:side %)) (:trades res))]
+                 (and (= 1 (:trade-count kpis))
+                      (= 1 (:closed-trade-count kpis))
+                      ;; Entry happened strictly on Day 2 (>= 2025-01-15T08:00:00Z), 0 Day-1 trades
+                      (>= (double (:t-sec (first buys))) 1736928000.0)
+                      (pos? (double (:pnl (first sells)))))))}
+
+   ;; 3. Intraday slot-adjusted RVOL & Day-0 rolling fallback
+   {:name    "wave6/o9-slot-adjusted-rvol-and-day0-fallback"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/set-candles :candles (build-three-session-rvol-5m)}]
+    :expect  (fn [s]
+               (let [bars     (m/series-candles (:candles s))
+                     enriched (into [] (bt/indicator-xf {:or-minutes 15}) bars)
+                     d1-b0    (nth enriched 0)
+                     d3-b0    (nth enriched 24)]
+                 (and (= :rvol/rolling-fallback (first (:rvol-state d1-b0)))
+                      (= :rvol/slot-adjusted (first (:rvol-state d3-b0)))
+                      (approx= 3.0 (bt/resolve-bar-field d3-b0 :rvol) 1e-6)
+                      (approx= 3.0 (bt/resolve-bar-field d3-b0 :cum-rvol) 1e-6))))}
+
+   ;; 4. ORB structural stops [:or-low] & [:or-mid] + :skipped-invalid-stop guard
+   {:name    "wave6/o9-structural-or-stops-and-skipped-invalid-stop-guard"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/set-candles :candles (build-reentry-and-gap-stop-series)}
+              {:type :exp/set-strategy
+               :strategy {:name :orb :params {:or-minutes 15}}}
+              {:type :exp/set-execution
+               :patch {:fee-bps 0.0 :slippage-bps 0.0
+                       :risk {:atr-win 5 :eval-mode :intraday-hl
+                              :stop [:or-low] :target [:none]
+                              :sizing [:risk-r 0.01 {:max-notional-pct 0.5}]
+                              :exit {:eod-flat [:exchange-close :XETR]}}}}
+              {:type :exp/run}]
+    :expect  (fn [s]
+               (let [res   (:last-result s)
+                     buys  (vec (filter #(= :buy (:side %)) (:trades res)))
+                     sells (vec (filter #(= :sell (:side %)) (:trades res)))
+                     audit (:risk-audit res)]
+                 (and (= 1 (count buys))
+                      (= 1 (count sells))
+                      ;; Day-1 stop placed at exact frozen :or-low 101.50
+                      (approx= 101.5 (double (:stop-px (first buys))) 1e-6)
+                      (= :stop (:exit-reason (first sells)))
+                      ;; Day-2 adverse gap-open below or-low skipped cleanly (never opened naked)
+                      (= 1 (:skipped-invalid-stop audit))
+                      (some #(= :skipped-invalid-stop (:code %)) (:warnings res))
+                      (:ok? (feat/check-o9-orb-laws res)))))}
+
+   ;; 5. Built-in :orb enforces 1 trade/session and cancels stale overnight pending buys
+   {:name    "wave6/o9-orb-max-entries-per-day-and-stale-overnight-cancel"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/set-candles :candles (build-reentry-and-gap-stop-series)}
+              {:type :exp/set-strategy
+               :strategy {:name :orb :params {:or-minutes 15} :max-entries-per-day 1}}
+              {:type :exp/set-execution
+               :patch {:fee-bps 0.0 :slippage-bps 0.0
+                       :risk {:atr-win 5 :eval-mode :intraday-hl
+                              :stop [:or-low] :target [:none]
+                              :sizing [:fixed-pct 1.0]
+                              :exit {:eod-flat [:exchange-close :XETR]}}}}
+              {:type :exp/run}]
+    :expect  (fn [s]
+               ;; Only 1 entry opened on Day 1 despite bar 5 & bar 6 re-firing above OR high
+               (= 1 (get-in s [:last-result :kpis :trade-count])))}
+
+   ;; 6. Entry :features snapshot causal & bit-identical across buy and sell (Law #21)
+   {:name    "wave6/o9-causal-entry-features-conserved-buy-to-sell"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+              {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 4 :slow-win 12}}}
+              {:type :exp/run}]
+    :expect  (fn [s]
+               (let [res   (:last-result s)
+                     buys  (filter #(= :buy (:side %)) (:trades res))
+                     sells (filter #(= :sell (:side %)) (:trades res))]
+                 (and (pos? (count sells))
+                      (every? #(and (map? (:features %)) (= 14 (count (:features %)))) buys)
+                      (:ok? (feat/check-o9-orb-laws res)))))}
+
+   ;; 7. Tie-safe Column Cruncher conservation, degenerate totality & monotonic ranking
+   {:name    "wave6/o9-column-cruncher-conservation-totality-and-ranking"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}]
+    :expect  (fn [_s]
+               (let [trs   (build-ranked-cruncher-trades)
+                     all-r (feat/crunch-all-columns trs {:buckets 4
+                                                         :columns [:rvol :gap-pct :or-range-pct :minute-of-day]})
+                     c-rv  (get-in all-r [:by-col :rvol])
+                     c-gp  (get-in all-r [:by-col :gap-pct])
+                     c-or  (get-in all-r [:by-col :or-range-pct])
+                     top-c (:col (first (:ranked all-r)))]
+                 (and (:ok? (feat/check-o9-cruncher-laws c-rv trs))
+                      (:ok? (feat/check-o9-cruncher-laws c-gp trs))
+                      ;; Constant column is cleanly tagged insufficient-buckets (zero exceptions)
+                      (= [:crunch/insufficient-buckets {:reason :all-values-tied}] (:status c-or))
+                      ;; Monotonic :rvol outranks split-flipping :gap-pct
+                      (= :rvol top-c)
+                      (> (double (:crunch-score c-rv)) (double (:crunch-score c-gp)))
+                      ;; Unified monoidal warnings present
+                      (some #(= :cruncher-in-sample-only (:code %)) (:warnings c-rv))
+                      (some #(= :cruncher-multiple-testing (:code %)) (:warnings c-rv)))))}
+
+   ;; 8. Tail prune AST interval-simplifier, strategy->expr Law #23b, and stateful verify-bucket-filter
+   {:name    "wave6/o9-tail-prune-interval-simplifier-and-verify-filter"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/set-candles :candles (build-oscillating-multi-trade-5m)}
+              {:type :exp/set-strategy :strategy {:name :sma-crossover :params {:fast-win 2 :slow-win 4}}}
+              {:type :exp/run}]
+    :expect  (fn [s]
+               (let [cs       (:candles s)
+                     spec     (:spec s)
+                     res      (:last-result s)
+                     cr       (get-in res [:column-buckets :by-col :vwap-dist-bps])
+                     [ok-p pr] (feat/preview-bucket-filter (:trades res) :vwap-dist-bps :exclude-worst cr)
+                     [ok-v vr] (feat/verify-bucket-filter spec cs (constantly 1.0) :vwap-dist-bps :exclude-worst cr)
+                     [ok-s sm] (feat/simplify-and-clauses [[:gt :rvol 1.1] [:gt :rvol 1.8]])
+                     [er-c ct] (feat/simplify-and-clauses [[:gt :rvol 2.0] [:lt :rvol 1.0]])
+                     v-buys    (filter #(= :buy (:side %)) (get-in vr [:verified :trades]))]
+                 (and (= :ok ok-p)
+                      (= :ok ok-v)
+                      (= :ok ok-s)
+                      (= [[:gt :rvol 1.8]] (:clauses sm))
+                      (= :err er-c)
+                      (= :contradictory-filter-bounds (:code ct))
+                      (every? #(bt/eval-expr (:clause vr) (or (:features %) {})) v-buys)
+                      (some? (fviews/filter-preview-view pr vr)))))}
+
+   ;; 9. CLI flag desugaring & applicative validation for ORB + --stop-or + --crunch
+   {:name    "wave6/o9-cli-orb-desugaring-and-applicative-validation"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/from-cli-flags
+               :flags {:strategy "orb" :or-minutes 15 :min-gap-pct 1.0 :min-rvol 1.5
+                       :stop-or "low" :risk-pct 1.0 :max-notional-pct 50.0 :eod-flat "XETR"}}
+              {:type :exp/set-candles :candles (build-two-session-xetr-5m)}
+              {:type :exp/run}]
+    :expect  (fn [s]
+               (let [spec   (:spec s)
+                     res    (:last-result s)
+                     v-ok   (feat/validate-orb-opts {:or-minutes 15 :min-gap-pct 0.01 :stop-or :low})
+                     c-ok   (feat/validate-crunch-opts {:buckets 4 :col :rvol :prune-mode :exclude-worst})
+                     v-bad  (feat/validate-orb-opts {:or-minutes 0 :min-gap-pct -1.0 :stop-or :bogus})
+                     c-bad  (feat/validate-crunch-opts {:buckets 1 :prune-mode :bad})]
+                 (and (= :orb (get-in spec [:strategy :name]))
+                      (= [:or-low] (get-in spec [:execution :risk :stop]))
+                      (approx= 0.01 (get-in spec [:strategy :params :min-gap-pct]) 1e-9)
+                      (= 1 (get-in res [:kpis :closed-trade-count]))
+                      (map? (:column-buckets res))
+                      (r/ok? v-ok)
+                      (r/ok? c-ok)
+                      (r/err? v-bad)
+                      (= 3 (count (get-in v-bad [1 :errors])))
+                      (r/err? c-bad)
+                      (= 2 (count (get-in c-bad [1 :errors]))))))}
+
+   ;; 10. DST-safe exchange-local-clock calendar check (EU winter/summer & US EST/EDT)
+   {:name    "wave6/o9-dst-safe-exchange-session-calendar"
+    :context :experiment
+    :init    experiment
+    :cmds    [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}]
+    :expect  (fn [_s]
+               (let [xetr-win (m/exchange-local-clock :XETR 1736841600.0) ;; 2025-01-14T08:00Z = 09:00 CET
+                     xetr-sum (m/exchange-local-clock :XETR 1752562800.0) ;; 2025-07-15T07:00Z = 09:00 CEST
+                     xnas-win (m/exchange-local-clock :XNAS 1736865000.0) ;; 2025-01-14T14:30Z = 09:30 EST
+                     xnas-sum (m/exchange-local-clock :XNAS 1752586200.0) ;; 2025-07-15T13:30Z = 09:30 EDT
+                     loc-unk  (m/exchange-local-clock :LOCAL 1736841600.0)]
+                 (and (= 540 (:minute-of-day xetr-win))
+                      (= 60  (:tz-offset-min xetr-win))
+                      (= 540 (:minute-of-day xetr-sum))
+                      (= 120 (:tz-offset-min xetr-sum))
+                      (= 570 (:minute-of-day xnas-win))
+                      (= -300 (:tz-offset-min xnas-win))
+                      (= 570 (:minute-of-day xnas-sum))
+                      (= -240 (:tz-offset-min xnas-sum))
+                      (false? (:known-mic? loc-unk))
+                      (nil? (:open-local loc-unk)))))}])

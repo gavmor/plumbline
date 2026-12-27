@@ -2,6 +2,7 @@
   (:include "cmath")
   (:require [clojure.string :as str]
             [plumbline.core.backtest :as bt]
+            [plumbline.core.features :as feat]
             [plumbline.core.model :as m]
             [plumbline.core.result :as r]
             [plumbline.core.validation :as val]))
@@ -70,12 +71,13 @@
                              :benchmark-ret-pct (:total-return-pct benchmark-kpis)})))))
 
 (defn cli-flags->hypothesis
-  "Desugars quick CLI flags (including Wave 3 O6 risk flags) into the exact same
-   canonical hypothesis map used by `--spec <file.edn>`."
+  "Desugars quick CLI flags (including Wave 3 O6 risk flags & Wave 6 O9 ORB flags)
+   into the exact same canonical hypothesis map used by `--spec <file.edn>`."
   [{:keys [strategy isin mic ticker interval range currency capital base-ccy
            fee-bps slippage-bps fast slow z-band fx-hedged? fill-timing
-           stop-pct stop-atr trailing-atr stop-eval target-r risk-pct
-           phantom-atr max-notional-pct max-hold-bars eod-flat atr-win]}]
+           stop-pct stop-atr trailing-atr stop-or stop-eval target-r risk-pct
+           phantom-atr max-notional-pct max-hold-bars eod-flat atr-win
+           or-minutes min-gap-pct min-rvol max-entries-per-day]}]
   (let [strat-kw (case (str strategy)
                    "sma"            :sma-crossover
                    "sma-crossover"  :sma-crossover
@@ -84,13 +86,20 @@
                    "vwap"           :vwap-reversion
                    "vwap-reversion" :vwap-reversion
                    "buy-and-hold"   :buy-and-hold
+                   "orb"            :orb
                    (keyword (or strategy "sma-crossover")))
         ft-kw    (cond
                    (keyword? fill-timing) fill-timing
                    (= "same-close" fill-timing) :same-close
                    (= "next-open" fill-timing) :next-open
                    :else :next-open)
+        or-stop  (when (some? stop-or)
+                   (case (if (keyword? stop-or) (name stop-or) (str/lower-case (str/trim (str stop-or))))
+                     "low" [:or-low]
+                     "mid" [:or-mid]
+                     [:invalid-stop-or stop-or]))
         stop-spec (cond
+                    (some? or-stop)      or-stop
                     (some? trailing-atr) [:trailing-atr (double trailing-atr)]
                     (some? stop-atr)     [:atr (double stop-atr)]
                     (some? stop-pct)     [:pct (/ (double stop-pct) 100.0)]
@@ -145,19 +154,26 @@
                        :fill-timing     ft-kw
                        :fx-hedged?      (boolean fx-hedged?)
                        :risk            risk-map}
-     :strategy        {:name   strat-kw
-                       :params (cond-> {}
-                                 fast   (assoc :fast-win (long fast))
-                                 slow   (assoc :slow-win (long slow))
-                                 z-band (assoc :z-band (double z-band)))}
+     :strategy        (cond-> {:name   strat-kw
+                               :params (cond-> {}
+                                         fast        (assoc :fast-win (long fast))
+                                         slow        (assoc :slow-win (long slow))
+                                         z-band      (assoc :z-band (double z-band))
+                                         or-minutes  (assoc :or-minutes (long or-minutes))
+                                         min-gap-pct (assoc :min-gap-pct (/ (double min-gap-pct) 100.0))
+                                         min-rvol    (assoc :min-rvol (double min-rvol)))}
+                        (some? max-entries-per-day)
+                        (assoc :max-entries-per-day (long max-entries-per-day)))
      :acceptance      {}}))
 
 (defn run-hypothesis
   "Purely executes a single-run or grid-sweep hypothesis against a validated
    `:plumbline/candle-series` and `fx-rate-fn`. Attaches Wave 5 (O8) `:plateau`
-   on multi-run sweeps, plus optional `:walk-forward` / `:monte-carlo` results."
+   on multi-run sweeps, plus optional `:walk-forward` / `:monte-carlo` / Wave 6 (O9)
+   `:column-buckets` (defaulting to `(not sweep?)`)."
   [{:keys [hypothesis/id execution strategy acceptance walk-forward monte-carlo] :as spec}
-   provenance candle-series fx-rate-fn {:keys [include-curves? run-at run-id]}]
+   provenance candle-series fx-rate-fn
+   {:keys [include-curves? include-column-buckets? crunch-buckets run-at run-id] :as opts}]
   (let [param-grid (expand-param-grid (or (:params strategy) {}))
         bench-key  (:beat-benchmark acceptance)
         bench-res  (when bench-key
@@ -166,11 +182,15 @@
         bench-kpis (when (and bench-res (r/ok? bench-res))
                      (get-in bench-res [1 :kpis]))
         sweep?     (> (count param-grid) 1)
+        do-crunch? (if (contains? opts :include-column-buckets?)
+                     (boolean include-column-buckets?)
+                     (not sweep?))
+        cb-n       (long (or crunch-buckets 4))
         runs       (mapv
                     (fn [p]
                       (let [bt-params (merge execution
                                              {:strategy (:name strategy)}
-                                             (select-keys strategy [:buy :sell])
+                                             (select-keys strategy [:buy :sell :max-entries-per-day])
                                              p)]
                         (r/rmap (bt/run-backtest bt-params candle-series fx-rate-fn)
                                 (fn [{:keys [kpis exit-attribution excursion-summary outlier-sensitivity
@@ -178,7 +198,9 @@
                                              position-state yearly-curves trades warnings]}]
                                   (let [mc-r   (when monte-carlo
                                                  (val/run-monte-carlo trades (:initial-capital execution) monte-carlo))
-                                        mc-val (when (and mc-r (r/ok? mc-r)) (second mc-r))]
+                                        mc-val (when (and mc-r (r/ok? mc-r)) (second mc-r))
+                                        cb-val (when do-crunch?
+                                                 (feat/crunch-all-columns trades {:buckets cb-n}))]
                                     (cond-> {:run/id              run-id
                                              :run/at              run-at
                                              :hypothesis          (assoc-in spec [:strategy :params] p)
@@ -196,6 +218,8 @@
                                              :warnings            (vec (or warnings []))}
                                       mc-val
                                       (assoc :monte-carlo mc-val :safe-f (:safe-f mc-val))
+                                      cb-val
+                                      (assoc :column-buckets cb-val)
                                       (or include-curves? (not sweep?))
                                       (assoc :curves {:equity         equity-curve
                                                       :drawdown       drawdown-curve
@@ -253,18 +277,21 @@
         pgrid (expand-param-grid (or (:params strat) {}))]
     (merge exec
            {:strategy (or (:name strat) (:strategy exec) :sma-crossover)}
-           (select-keys strat [:buy :sell])
+           (select-keys strat [:buy :sell :max-entries-per-day])
            (first pgrid))))
 
 (defn- stop->phantom
   "Converts any active stop spec into a valid static `:phantom` spec
-   (`[:trailing-atr k]` -> `[:atr k]`) so 1R geometry stays identical when stop is ablated."
+   (`[:trailing-atr k]` -> `[:atr k]`; `[:or-low]`/`[:or-mid]` preserved) so 1R
+   geometry stays identical when stop is ablated."
   [stop-spec]
   (when (vector? stop-spec)
     (case (first stop-spec)
       :pct          [:pct (double (second stop-spec))]
       :atr          [:atr (double (second stop-spec))]
       :trailing-atr [:atr (double (second stop-spec))]
+      :or-low       [:or-low]
+      :or-mid       [:or-mid]
       nil)))
 
 (defn- resolve-ablation-stop-spec

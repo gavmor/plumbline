@@ -6,6 +6,7 @@
   (:require [clojure.string :as str]
             [kit.ui-facade :as facade]
             [plumbline.core.api :as api]
+            [plumbline.core.features :as feat]
             [plumbline.core.model :as m]
             [plumbline.core.transport-sm :as sm]))
 
@@ -19,7 +20,7 @@
 (def ccy-options ["EUR" "USD" "GBP" "CHF" "SEK"])
 (def interval-options ["1m" "5m" "15m" "30m" "1h" "1d"])
 (def range-options (vec api/range-preset-order))
-(def strategy-options ["sma-crossover" "ema-crossover" "vwap-reversion" "buy-and-hold" "expr"])
+(def strategy-options ["sma-crossover" "ema-crossover" "vwap-reversion" "buy-and-hold" "orb" "expr"])
 (def fill-timing-options ["Next Open" "Same Close (Legacy)"])
 
 (defn fill-timing->label [ft]
@@ -182,16 +183,19 @@
 
 ;; ---------- Wave 3 (O6) Risk Core Projections (Zero FFI, 1:1 EDN Parity) ----------
 
-(def stop-kind-options       ["None" "Fixed %" "ATR" "Trailing ATR"])
+(def stop-kind-options       ["None" "Fixed %" "ATR" "Trailing ATR" "OR Low" "OR Mid"])
 (def stop-eval-options       ["Intraday H/L" "EOD Close"])
 (def sizing-kind-options     ["Fixed %" "Risk % (1R)"])
 (def eod-flat-options        ["None" "XETR" "XLON" "XPAR" "XAMS" "XMIL" "XMAD" "XSWX" "IEX"])
 (def bt-lower-view-options
-  ["Drawdown" "Exit Audit" "Trade Log" "Stop Ablation" "Excursion & Sweep" "Trade Replay" "Validation (O8)"])
+  ["Drawdown" "Exit Audit" "Trade Log" "Stop Ablation" "Excursion & Sweep"
+   "Trade Replay" "Validation (O8)" "Column Cruncher (O9)"])
 (def bt-trade-filter-options ["All" "Gaps" "Worst R"])
 (def bt-excursion-subview-options ["MAE Scatter" "MFE Giveback" "Stop Sweep" "E-Ratio"])
 (def bt-leak-reel-options ["All" "Worst MAE" "Round-Trippers" "Stopped-Then-Ran" "Ambiguous"])
 (def bt-o8-subview-options ["Walk-Forward" "Monte Carlo" "Plateau Grid" "Regimes & Stress"])
+(def bt-crunch-col-options (mapv (comp str :key) feat/starter-feature-columns))
+(def bt-crunch-buckets-options ["2" "3" "4" "5"])
 
 (defn label->leak-reel-key [lbl]
   (case lbl
@@ -226,6 +230,8 @@
                     "Fixed %"      [:pct (/ (clamp-num stop-val 0.5 30.0) 100.0)]
                     "ATR"          [:atr (clamp-num stop-val 0.5 6.0)]
                     "Trailing ATR" [:trailing-atr (clamp-num stop-val 0.5 6.0)]
+                    "OR Low"       [:or-low]
+                    "OR Mid"       [:or-mid]
                     [:none])
         stop-on?  (not= :none (first stop-spec))
         sz-spec   (if (= "Risk % (1R)" sz-kind)
@@ -260,6 +266,8 @@
                    :pct          (format "{:.1f}% ({})" (* 100.0 (double s-val)) ev-s)
                    :atr          (format "{:.1f}xATR ({})" (double s-val) ev-s)
                    :trailing-atr (format "Trail {:.1f}x ({})" (double s-val) ev-s)
+                   :or-low       (format "OR Low ({})" ev-s)
+                   :or-mid       (format "OR Mid ({})" ev-s)
                    (if-let [ph (and (= :risk-r sz-tag) (:phantom sz-opts))]
                      (format "Phantom {:.1f}xATR" (double (second ph)))
                      "No Stop"))
@@ -278,6 +286,53 @@
                     (if (not= :none (first eod-spec)) 1 0))]
     (str "Risk: " stop-str tgt-str sz-str ext-str " | DoF " dof)))
 
+;; ---------- Wave 6 (O9) Column Cruncher Toolbar Surface ----------
+
+(defn cruncher-toolbar-surface
+  "Pure `kit.ui-facade` surface for the Backtest `Column Cruncher (O9)` lower view.
+   Disables Exclude Worst, Keep Top, and Verify Filter with explicit `:disabled-reason`
+   whenever the selected column has insufficient buckets or zero closed trades."
+  [st {:keys [ok? has-filter? disabled-reason]}]
+  (let [col-cur (safe-selected bt-crunch-col-options (or (:o9-crunch-col st) ":rvol"))
+        b-cur   (safe-selected bt-crunch-buckets-options (str (or (:o9-crunch-buckets st) "4")))
+        reason  (or disabled-reason "Insufficient buckets (< 2 distinct groups) to synthesize filter.")
+        excl-a  (if ok?
+                  (facade/benign :o9-exclude-worst "Exclude Worst"
+                                 {:type :studio/o9-stage-filter :mode :exclude-worst})
+                  (facade/disabled-action :o9-exclude-worst "Exclude Worst" :benign
+                                          {:type :studio/o9-stage-filter :mode :exclude-worst}
+                                          reason))
+        keep-a  (if ok?
+                  (facade/benign :o9-keep-top "Keep Top"
+                                 {:type :studio/o9-stage-filter :mode :keep-top})
+                  (facade/disabled-action :o9-keep-top "Keep Top" :benign
+                                          {:type :studio/o9-stage-filter :mode :keep-top}
+                                          reason))
+        ver-a   (if (and ok? has-filter?)
+                  (facade/benign :o9-verify-filter "Verify Filter"
+                                 {:type :studio/o9-verify-filter})
+                  (facade/disabled-action :o9-verify-filter "Verify Filter" :benign
+                                          {:type :studio/o9-verify-filter}
+                                          (if ok?
+                                            "Stage a filter via Exclude Worst or Keep Top before verifying."
+                                            reason)))
+        clr-a   (if has-filter?
+                  (facade/benign :o9-clear-filter "Clear Filter"
+                                 {:type :studio/o9-clear-filter})
+                  (facade/disabled-action :o9-clear-filter "Clear Filter" :benign
+                                          {:type :studio/o9-clear-filter}
+                                          "No active Column Cruncher filter to clear."))]
+    (facade/surface
+     nil
+     [(facade/selection :o9-crunch-col "Column" bt-crunch-col-options col-cur
+                        {:type :studio/set-o9-col})
+      (facade/selection :o9-crunch-buckets "Buckets" bt-crunch-buckets-options b-cur
+                        {:type :studio/set-o9-buckets})
+      excl-a
+      keep-a
+      ver-a
+      clr-a])))
+
 ;; ---------- Backtest Controls Surface ----------
 
 (defn backtest-controls-surface
@@ -286,12 +341,14 @@
   [st]
   (let [rng-cur   (safe-selected range-options (:range st))
         strat-cur (safe-selected strategy-options (:strategy st))
+        orb?      (= "orb" strat-cur)
         ft-cur    (safe-selected fill-timing-options (fill-timing->label (:fill-timing st)))
         local?    (= :local (:data-source st))
         has-bt?   (some? (:bt-result st))
         risk-open? (boolean (:risk-drawer-open? st))
         stop-kind (safe-selected stop-kind-options (or (:risk-stop-kind st) "None"))
         stop-on?  (not= "None" stop-kind)
+        stop-needs-val? (contains? #{"Fixed %" "ATR" "Trailing ATR"} stop-kind)
         eval-cur  (safe-selected stop-eval-options (or (:risk-eval-mode st) "Intraday H/L"))
         sz-kind   (safe-selected sizing-kind-options (or (:risk-sizing-kind st) "Fixed %"))
         risk-r?   (= "Risk % (1R)" sz-kind)
@@ -312,16 +369,18 @@
         (when risk-open?
           (cond-> [(facade/selection :bt-risk-stop-kind "Stop" stop-kind-options stop-kind
                                      {:type :studio/set-risk :key :risk-stop-kind})]
+            stop-needs-val?
+            (conj (facade/bounded-numeric :bt-risk-stop-val
+                                          (if (= "Fixed %" stop-kind) "Stop %" "Stop ATR x")
+                                          (if (= "Fixed %" stop-kind)
+                                            (clamp-num (or (:risk-stop-val st) 5.0) 0.5 30.0)
+                                            (clamp-num (or (:risk-stop-val st) 2.0) 0.5 6.0))
+                                          0.5 (if (= "Fixed %" stop-kind) 30.0 6.0)
+                                          {:type :studio/set-risk :key :risk-stop-val}))
+
             stop-on?
-            (into [(facade/bounded-numeric :bt-risk-stop-val
-                                           (if (= "Fixed %" stop-kind) "Stop %" "Stop ATR x")
-                                           (if (= "Fixed %" stop-kind)
-                                             (clamp-num (or (:risk-stop-val st) 5.0) 0.5 30.0)
-                                             (clamp-num (or (:risk-stop-val st) 2.0) 0.5 6.0))
-                                           0.5 (if (= "Fixed %" stop-kind) 30.0 6.0)
-                                           {:type :studio/set-risk :key :risk-stop-val})
-                   (facade/selection :bt-risk-eval-mode "Stop Eval" stop-eval-options eval-cur
-                                     {:type :studio/set-risk :key :risk-eval-mode})])
+            (conj (facade/selection :bt-risk-eval-mode "Stop Eval" stop-eval-options eval-cur
+                                    {:type :studio/set-risk :key :risk-eval-mode}))
 
             true
             (conj (facade/selection :bt-risk-sizing-kind "Sizing" sizing-kind-options sz-kind
@@ -369,74 +428,85 @@
                                              5.0 60.0 {:type :studio/set-param :key :slow-win})
                      (facade/bounded-numeric :bt-z-band "VWAP Band"
                                              (clamp-num (:z-band st) 0.001 0.03)
-                                             0.001 0.03 {:type :studio/set-param :key :z-band})
-                     (facade/bounded-numeric :bt-fee-bps "Fee (bps)"
-                                             (clamp-num (:fee-bps st) 0.0 50.0)
-                                             0.0 50.0 {:type :studio/set-param :key :fee-bps})
-                     (facade/bounded-numeric :bt-slippage-bps "Slip (bps)"
-                                             (clamp-num (:slippage-bps st) 0.0 30.0)
-                                             0.0 30.0 {:type :studio/set-param :key :slippage-bps})
-                     (facade/bounded-numeric :bt-capital "Capital"
-                                             (clamp-num (:initial-capital st) 1000.0 100000.0)
-                                             1000.0 100000.0 {:type :studio/set-param :key :initial-capital})
-                     (facade/toggle :bt-fx-hedged "FX Hedged" (:fx-hedged? st)
-                                    {:type :studio/toggle :key :fx-hedged?})
-                     (facade/toggle :bt-show-pipeline "Show Pipeline Graph" (:show-pipeline? st)
-                                    {:type :studio/toggle :key :show-pipeline?})
-                     (facade/toggle :bt-risk-open "Risk Core" risk-open?
-                                    {:type :studio/toggle :key :risk-drawer-open?})
-                     (facade/selection :bt-lower-view "Lower View" bt-lower-view-options lv-cur
-                                       {:type :studio/select-lower-view})
-                     (facade/selection :bt-trade-filter "Trade Filter" bt-trade-filter-options tf-cur
-                                       {:type :studio/select-trade-filter})
-                     (facade/selection :bt-excursion-subview "Sub-View" bt-excursion-subview-options esv-cur
-                                       {:type :studio/select-excursion-subview})
-                     (facade/bounded-numeric :bt-mae-sweep-k "Sweep k"
-                                             (clamp-num (or (:bt-mae-sweep-k st) 1.5) 0.25 4.0)
-                                             0.25 4.0 {:type :studio/set-mae-sweep-k})
-                     (facade/benign :bt-verify-stop "Verify Stop"
-                                    {:type :studio/verify-stop})
-                     (facade/selection :bt-leak-filter "Leak Reel" bt-leak-reel-options lr-cur
-                                       {:type :studio/select-leak-filter})
-                     (facade/benign :bt-replay-prev "< Prev"
-                                    {:type :studio/replay-prev})
-                     (facade/benign :bt-replay-next "Next >"
-                                    {:type :studio/replay-next})
-                     (facade/bounded-numeric :bt-replay-pad "Pad"
-                                             (clamp-num (or (:bt-replay-pad st) 10.0) 0.0 40.0)
-                                             0.0 40.0 {:type :studio/set-replay-pad})
-                     (facade/toggle :bt-replay-show-k "Show k ATR" (boolean (if (contains? st :bt-replay-show-k?) (:bt-replay-show-k? st) true))
-                                    {:type :studio/toggle :key :bt-replay-show-k?})
-                     (facade/selection :bt-o8-subview "O8 Sub-View" bt-o8-subview-options o8sv-cur
-                                       {:type :studio/select-o8-subview})
-                     (facade/bounded-numeric :bt-wfa-is "WFA IS Bars"
-                                             (clamp-num (or (:bt-wfa-is st) 40.0) 10.0 200.0)
-                                             10.0 200.0 {:type :studio/set-o8 :key :bt-wfa-is})
-                     (facade/bounded-numeric :bt-wfa-oos "WFA OOS Bars"
-                                             (clamp-num (or (:bt-wfa-oos st) 20.0) 5.0 100.0)
-                                             5.0 100.0 {:type :studio/set-o8 :key :bt-wfa-oos})
-                     (facade/toggle :bt-wfa-anchored "Anchored" (boolean (:bt-wfa-anchored? st))
-                                    {:type :studio/toggle :key :bt-wfa-anchored?})
-                     (facade/benign :bt-run-wfa "Run WFA"
-                                    {:type :studio/run-wfa})
-                     (facade/bounded-numeric :bt-mc-trials "MC Trials"
-                                             (clamp-num (or (:bt-mc-trials st) 250.0) 50.0 2000.0)
-                                             50.0 2000.0 {:type :studio/set-o8 :key :bt-mc-trials})
-                     (facade/bounded-numeric :bt-mc-seed "MC Seed"
-                                             (clamp-num (or (:bt-mc-seed st) 42.0) 1.0 9999.0)
-                                             1.0 9999.0 {:type :studio/set-o8 :key :bt-mc-seed})
-                     (facade/bounded-numeric :bt-mc-max-dd "Max DD %"
-                                             (clamp-num (or (:bt-mc-max-dd st) 20.0) 5.0 60.0)
-                                             5.0 60.0 {:type :studio/set-o8 :key :bt-mc-max-dd})
-                     (facade/benign :bt-run-mc "Run MC"
-                                    {:type :studio/run-mc})
-                     (facade/benign :bt-run-plateau "Run Plateau"
-                                    {:type :studio/run-plateau})
-                     (facade/text-input :bt-local-path "CSV / JSONL Path"
-                                        (or (:local-file-path st) "")
-                                        {:type :studio/set-local-path})
-                     (facade/state-changing :bt-load-csv "Load CSV"
-                                            {:type :studio/load-local-file})]
+                                             0.001 0.03 {:type :studio/set-param :key :z-band})]
+                    orb?
+                    (into [(facade/bounded-numeric :bt-or-minutes "OR Min"
+                                                   (clamp-num (or (:or-minutes st) 15.0) 5.0 120.0)
+                                                   5.0 120.0 {:type :studio/set-param :key :or-minutes})
+                           (facade/bounded-numeric :bt-min-gap-pct "Min Gap %"
+                                                   (clamp-num (or (:min-gap-pct st) 0.0) 0.0 10.0)
+                                                   0.0 10.0 {:type :studio/set-param :key :min-gap-pct})
+                           (facade/bounded-numeric :bt-min-rvol "Min RVOL"
+                                                   (clamp-num (or (:min-rvol st) 0.0) 0.0 5.0)
+                                                   0.0 5.0 {:type :studio/set-param :key :min-rvol})])
+                    true
+                    (into [(facade/bounded-numeric :bt-fee-bps "Fee (bps)"
+                                                   (clamp-num (:fee-bps st) 0.0 50.0)
+                                                   0.0 50.0 {:type :studio/set-param :key :fee-bps})
+                           (facade/bounded-numeric :bt-slippage-bps "Slip (bps)"
+                                                   (clamp-num (:slippage-bps st) 0.0 30.0)
+                                                   0.0 30.0 {:type :studio/set-param :key :slippage-bps})
+                           (facade/bounded-numeric :bt-capital "Capital"
+                                                   (clamp-num (:initial-capital st) 1000.0 100000.0)
+                                                   1000.0 100000.0 {:type :studio/set-param :key :initial-capital})
+                           (facade/toggle :bt-fx-hedged "FX Hedged" (:fx-hedged? st)
+                                          {:type :studio/toggle :key :fx-hedged?})
+                           (facade/toggle :bt-show-pipeline "Show Pipeline Graph" (:show-pipeline? st)
+                                          {:type :studio/toggle :key :show-pipeline?})
+                           (facade/toggle :bt-risk-open "Risk Core" risk-open?
+                                          {:type :studio/toggle :key :risk-drawer-open?})
+                           (facade/selection :bt-lower-view "Lower View" bt-lower-view-options lv-cur
+                                             {:type :studio/select-lower-view})
+                           (facade/selection :bt-trade-filter "Trade Filter" bt-trade-filter-options tf-cur
+                                             {:type :studio/select-trade-filter})
+                           (facade/selection :bt-excursion-subview "Sub-View" bt-excursion-subview-options esv-cur
+                                             {:type :studio/select-excursion-subview})
+                           (facade/bounded-numeric :bt-mae-sweep-k "Sweep k"
+                                                   (clamp-num (or (:bt-mae-sweep-k st) 1.5) 0.25 4.0)
+                                                   0.25 4.0 {:type :studio/set-mae-sweep-k})
+                           (facade/benign :bt-verify-stop "Verify Stop"
+                                          {:type :studio/verify-stop})
+                           (facade/selection :bt-leak-filter "Leak Reel" bt-leak-reel-options lr-cur
+                                             {:type :studio/select-leak-filter})
+                           (facade/benign :bt-replay-prev "< Prev"
+                                          {:type :studio/replay-prev})
+                           (facade/benign :bt-replay-next "Next >"
+                                          {:type :studio/replay-next})
+                           (facade/bounded-numeric :bt-replay-pad "Pad"
+                                                   (clamp-num (or (:bt-replay-pad st) 10.0) 0.0 40.0)
+                                                   0.0 40.0 {:type :studio/set-replay-pad})
+                           (facade/toggle :bt-replay-show-k "Show k ATR" (boolean (if (contains? st :bt-replay-show-k?) (:bt-replay-show-k? st) true))
+                                          {:type :studio/toggle :key :bt-replay-show-k?})
+                           (facade/selection :bt-o8-subview "O8 Sub-View" bt-o8-subview-options o8sv-cur
+                                             {:type :studio/select-o8-subview})
+                           (facade/bounded-numeric :bt-wfa-is "WFA IS Bars"
+                                                   (clamp-num (or (:bt-wfa-is st) 40.0) 10.0 200.0)
+                                                   10.0 200.0 {:type :studio/set-o8 :key :bt-wfa-is})
+                           (facade/bounded-numeric :bt-wfa-oos "WFA OOS Bars"
+                                                   (clamp-num (or (:bt-wfa-oos st) 20.0) 5.0 100.0)
+                                                   5.0 100.0 {:type :studio/set-o8 :key :bt-wfa-oos})
+                           (facade/toggle :bt-wfa-anchored "Anchored" (boolean (:bt-wfa-anchored? st))
+                                          {:type :studio/toggle :key :bt-wfa-anchored?})
+                           (facade/benign :bt-run-wfa "Run WFA"
+                                          {:type :studio/run-wfa})
+                           (facade/bounded-numeric :bt-mc-trials "MC Trials"
+                                                   (clamp-num (or (:bt-mc-trials st) 250.0) 50.0 2000.0)
+                                                   50.0 2000.0 {:type :studio/set-o8 :key :bt-mc-trials})
+                           (facade/bounded-numeric :bt-mc-seed "MC Seed"
+                                                   (clamp-num (or (:bt-mc-seed st) 42.0) 1.0 9999.0)
+                                                   1.0 9999.0 {:type :studio/set-o8 :key :bt-mc-seed})
+                           (facade/bounded-numeric :bt-mc-max-dd "Max DD %"
+                                                   (clamp-num (or (:bt-mc-max-dd st) 20.0) 5.0 60.0)
+                                                   5.0 60.0 {:type :studio/set-o8 :key :bt-mc-max-dd})
+                           (facade/benign :bt-run-mc "Run MC"
+                                          {:type :studio/run-mc})
+                           (facade/benign :bt-run-plateau "Run Plateau"
+                                          {:type :studio/run-plateau})
+                           (facade/text-input :bt-local-path "CSV / JSONL Path"
+                                              (or (:local-file-path st) "")
+                                              {:type :studio/set-local-path})
+                           (facade/state-changing :bt-load-csv "Load CSV"
+                                                  {:type :studio/load-local-file})])
                     risk-open?
                     (into risk-controls)
                     local?
