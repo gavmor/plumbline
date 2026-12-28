@@ -23,7 +23,7 @@ Both narrated story tutorials are 100% pure-GUI **Plumbline Studio** walkthrough
 
 [![Watch Episode 1 — The Stop That Lied](docs/videos/01-the-stop-that-lied-poster.png)](docs/videos/01-the-stop-that-lied.mp4)
 
-> **[Watch / Download MP4 (`2:40`, `8.2 MB`, 1280×920 @ 30fps)](docs/videos/01-the-stop-that-lied.mp4)** · **[Direct Raw MP4](https://github.com/gavmor/sparcero-workbench/raw/main/docs/videos/01-the-stop-that-lied.mp4)**
+> **[Watch / Download MP4 (`2:40`, `8.2 MB`, 1280×920 @ 30fps)](docs/videos/01-the-stop-that-lied.mp4)** · **[Direct Raw MP4](https://github.com/gavmor/plumbline/raw/main/docs/videos/01-the-stop-that-lied.mp4)**
 
 <details>
 <summary>Episode 1 Story Beats (0:00 – 2:40)</summary>
@@ -44,7 +44,7 @@ Both narrated story tutorials are 100% pure-GUI **Plumbline Studio** walkthrough
 
 [![Watch Episode 2 — The First Fifteen Minutes](docs/videos/02-the-first-fifteen-minutes-poster.png)](docs/videos/02-the-first-fifteen-minutes.mp4)
 
-> **[Watch / Download MP4 (`3:35`, `12 MB`, 1280×920 @ 30fps)](docs/videos/02-the-first-fifteen-minutes.mp4)** · **[Direct Raw MP4](https://github.com/gavmor/sparcero-workbench/raw/main/docs/videos/02-the-first-fifteen-minutes.mp4)**
+> **[Watch / Download MP4 (`3:35`, `12 MB`, 1280×920 @ 30fps)](docs/videos/02-the-first-fifteen-minutes.mp4)** · **[Direct Raw MP4](https://github.com/gavmor/plumbline/raw/main/docs/videos/02-the-first-fifteen-minutes.mp4)**
 
 <details>
 <summary>Episode 2 Story Beats (0:00 – 3:35)</summary>
