@@ -443,6 +443,85 @@
         (finally
           (at/stop-studio! ctx))))))
 
+(deftest o9-orb-and-column-cruncher-studio-test
+  (testing "Wave 6 (O9): Studio exposes Strategy 'orb' (OR Min/Min Gap %/Min RVOL + Day-0 honesty), OR Low/Mid structural stops hiding numeric stop & Phantom ATR, and Column Cruncher (O9) with Exclude Worst, Verify Filter, Clear Filter, and degenerate :gap-pct disabled guardrails"
+    (let [ctx (at/start-studio! {:mock? true})]
+      (try
+        (at/open-tab! ctx :backtest)
+
+        (testing "Selecting Strategy 'orb' reveals bounded ORB controls and Day-0 single-session notice"
+          (at/select-strategy! ctx "orb")
+          (let [labels (at/visible-labels ctx)]
+            (is (contains? labels "OR Min") "Expected bounded OR Min control when orb is active")
+            (is (contains? labels "Min Gap %") "Expected bounded Min Gap % control when orb is active")
+            (is (contains? labels "Min RVOL") "Expected bounded Min RVOL control when orb is active"))
+          (is (seq (at/visible-labels-matching ctx ["Day 0 single session" "single-session-no-prior"]))
+              (str "Expected honest Day-0 single-session warning on offline SAP sample; got: "
+                   (pr-str (at/visible-labels-matching ctx ["WARN" "Day 0" "session"])))))
+
+        (testing "Risk Core structural stops 'OR Low' and 'OR Mid' hide numeric stop & Phantom ATR under 1R sizing"
+          (at/toggle-risk-core! ctx)
+          (at/select-risk-stop! ctx "OR Low")
+          (at/select-risk-sizing! ctx "Risk % (1R)")
+          (is (empty? (at/visible-labels-matching ctx ["Stop %" "Stop ATR x" "Phantom ATR x"]))
+              "Expected numeric stop-value and Phantom ATR inputs hidden for OR Low")
+          (is (seq (at/visible-labels-matching ctx ["OR Low (HL)" "DoF 1"]))
+              (str "Expected Risk Summary Pill to reflect OR Low (HL) and DoF 1; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Risk:"]))))
+          (at/select-risk-stop! ctx "OR Mid")
+          (is (seq (at/visible-labels-matching ctx ["OR Mid (HL)"]))
+              "Expected Risk Summary Pill to reflect OR Mid (HL)")
+          ;; Reset to clean SMA + None stop so default offline sample has >= 2 closed trades for Cruncher
+          (at/select-risk-stop! ctx "None")
+          (at/select-risk-sizing! ctx "Fixed %")
+          (at/toggle-risk-core! ctx)
+          (at/select-strategy! ctx "sma-crossover"))
+
+        (testing "Column Cruncher (O9) ranks columns, stages Exclude Worst -> Verify Filter -> Keep Top -> Clear Filter"
+          (at/select-lower-view! ctx "Column Cruncher (O9)")
+          (let [labels (at/visible-labels ctx)]
+            (is (contains? labels "Column") "Expected Column selector in Column Cruncher (O9)")
+            (is (contains? labels "Buckets") "Expected Buckets selector in Column Cruncher (O9)")
+            (is (contains? labels "Exclude Worst") "Expected Exclude Worst button")
+            (is (contains? labels "Keep Top") "Expected Keep Top button")
+            (is (contains? labels "Verify Filter") "Expected Verify Filter button")
+            (is (contains? labels "Clear Filter") "Expected Clear Filter button"))
+          (is (seq (at/visible-labels-matching ctx ["Ranked Entry-Feature Columns"]))
+              "Expected Ranked Entry-Feature Columns table")
+          (is (seq (at/visible-labels-matching ctx ["cruncher-in-sample-only" "in-sample"]))
+              "Expected anti-overfitting in-sample warning banner")
+
+          ;; Select :vwap-dist-bps (always populated on single-session Day-0 sample) and stage Exclude Worst
+          (at/select-crunch-column! ctx ":vwap-dist-bps")
+          (at/exclude-worst-bucket! ctx)
+          (is (seq (at/visible-labels-matching ctx ["Before vs After (In-Sample Shortcut)"]))
+              (str "Expected Before vs After preview after clicking Exclude Worst; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Before" "Rule"]))))
+          (is (seq (at/visible-labels-matching ctx ["Rule (:expr"]))
+              "Expected synthesized declarative :expr rule line")
+
+          ;; Run Stage-3 stateful Shortcut-vs-Reality Diff
+          (at/verify-crunch-filter! ctx)
+          (is (seq (at/visible-labels-matching ctx ["Verified Stateful Reality"]))
+              (str "Expected Verified Stateful Reality diff after clicking Verify Filter; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Verified" "Synthesized"]))))
+
+          ;; Stage Keep Top then Clear Filter cleanly
+          (at/keep-top-bucket! ctx)
+          (at/clear-crunch-filter! ctx)
+          (is (empty? (at/visible-labels-matching ctx ["Before vs After (In-Sample Shortcut)" "Verified Stateful Reality"]))
+              "Expected Clear Filter to reset active preview and verified diff"))
+
+        (testing "Degenerate all-missing :gap-pct column on Day 0 shows explicit disabled explanation with zero NaN"
+          (at/select-crunch-column! ctx ":gap-pct")
+          (is (seq (at/visible-labels-matching ctx ["Insufficient Buckets" "all-values-missing"]))
+              (str "Expected explicit Insufficient Buckets notice for all-missing :gap-pct; got: "
+                   (pr-str (at/visible-labels-matching ctx ["Insufficient" "Missing" "Valid="]))))
+          (is (empty? (at/visible-labels-matching ctx ["NaN" "Inf"]))
+              "Degenerate column must never emit NaN/Inf"))
+        (finally
+          (at/stop-studio! ctx))))))
+
 (defn -main [& _args]
   (let [{:keys [fail error]} (run-tests 'plumbline.at.studio-acceptance-test)]
     (when (pos? (+ (or fail 0) (or error 0)))

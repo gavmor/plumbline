@@ -20,7 +20,8 @@
             [plumbline.core.wave2-scenarios :as wave2]
             [plumbline.core.wave3-scenarios :as wave3]
             [plumbline.core.wave4-scenarios :as wave4]
-            [plumbline.core.wave5-scenarios :as wave5]))
+            [plumbline.core.wave5-scenarios :as wave5]
+            [plumbline.core.wave6-scenarios :as wave6]))
 
 ;; ---------- Shared Environment ----------
 
@@ -942,8 +943,11 @@
 (def wave5-catalog
   (wave5/build-catalog {:experiment experiment-init}))
 
+(def wave6-catalog
+  (wave6/build-catalog {:experiment experiment-init}))
+
 (def catalog
-  (vec (concat core-catalog pod-catalog wave1-catalog wave2-catalog wave3-catalog wave4-catalog wave5-catalog)))
+  (vec (concat core-catalog pod-catalog wave1-catalog wave2-catalog wave3-catalog wave4-catalog wave5-catalog wave6-catalog)))
 
 ;; ---------- Runners ----------
 

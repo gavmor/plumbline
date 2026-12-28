@@ -60,19 +60,17 @@ Each gap records: (1) timestamped/attributed evidence, (2) current app state ver
 - **Recurrence / Priority:** Recurring in E103, E52, Ep. 037, Ep. 060, Davey — **P0 (Closed in Wave 3)**.
 - **Scenario:** `pod/lyop-e103-mar-r-multiples-and-time-underwater` (now `:representable`)
 
-### Gap 10 — Opening Range Breakout (ORB) primitives: cross-day gap & time-of-day fields
+### Gap 10 — Opening Range Breakout (ORB) primitives: cross-day gap & time-of-day fields — **[CLOSED in Wave 6 (`O9`)]**
 - **Evidence:** *Line Your Own Pockets* E74 (`34:34–37:03`): Michael explicitly rejects toy moving-average crossovers as a starter strategy and chooses **Opening Range Breakout (ORB)** because it forces the engine to expose: (1) prior day's close / gap %, (2) time of day, (3) relative volume, and (4) stop/target.
-- **Current state:** [`indicator-xf`](../src/sparcero/core/backtest.jank) does not attach `:prev-day-close`, `:gap-pct`, `:minute-of-day`, `:or-high`, `:or-low`, or `:rvol`. Referencing them in `:expr` evaluates to `nil` → `false` (0 trades).
-- **Proposed change:** Add a session-context transducer attaching `:prev-day-close`, `:gap-pct`, `:minute-of-day`, `:or-high`/`:or-low` (configurable opening range minutes), and `:rvol` so ORB is a first-class declarative `:expr` strategy and Studio starter template.
-- **Recurrence / Priority:** E74 (`35:17`), E46 — **P1 (Build 3)**.
-- **Scenario:** `pod/lyop-e74-orb-gap-and-time-of-day-fields`
+- **Resolution:** [`exchange-session-schedules`](../src/plumbline/core/model.jank) + [`session-context-xf`](../src/plumbline/core/backtest.jank) attach DST-safe exchange-local `:clock`, tagged `:prior-session` (`[:prior/none | :prior/available ...]`), tagged `:opening-range` (`[:or/forming | :or/frozen | :or/unavailable ...]`), tagged `:rvol-state` (`[:rvol/slot-adjusted | :rvol/rolling-fallback ...]`), and `:bar-features` projected via `resolve-bar-field` into `eval-expr` + `:orb` + `[:or-low]`/`[:or-mid]` structural stops (Laws #19–#20 & #24).
+- **Recurrence / Priority:** E74 (`35:17`), E46 — **P1 (Closed in Wave 6)**.
+- **Scenario:** `pod/lyop-e74-orb-gap-and-time-of-day-fields` (now `:representable`)
 
-### Gap 11 — Entry feature column library & bucket slicer ("Strategy Cruncher")
+### Gap 11 — Entry feature column library & bucket slicer ("Strategy Cruncher") — **[CLOSED in Wave 6 (`O9`)]**
 - **Evidence:** *Line Your Own Pockets* E74 (`05:31–06:46` Dave: *"adding the custom columns — that's the key piece to actually getting a strategy that's profitable. If you're not able to do that, you're just guessing and checking"*), E46 (*Library of Columns*), E52 (`25:12` pruning lowest-expectancy 1/3 of trades to free buying power).
-- **Current state:** Trades record no entry-bar feature snapshot (`:features`) and there is no pure bucket-aggregation / column-cruncher projection.
-- **Proposed change:** Snapshot a configurable `:feature-columns` map onto every trade at entry (e.g. `:gap-pct`, `:minute-of-day`, `:atr-14`, `:vwap-dist-bps`, `:rvol`) and add a pure quantile/bucket slicer + Studio "Column Cruncher" table showing PnL, Win%, Avg R, and MAE per bucket with one-click filter preview.
-- **Recurrence / Priority:** E74, E46, E52, E103 — **P0 (Build 3)**.
-- **Scenario:** `pod/lyop-e74-entry-feature-column-library`
+- **Resolution:** [`phase-4-signal`](../src/plumbline/core/backtest.jank) freezes the 14 canonical entry `:features` causally at decision bar `t-1` and preserves them identically across `:buy` and `:sell` (Law #21); stateless [`plumbline.core.features`](../src/plumbline/core/features.jank) implements tie-safe remaining-mass bucket partitioning (Law #22), Spearman/Welch-t/HLZ/H1→H2 split-stability ranking, AST interval-simplifier + `strategy->expr` identity (Law #23a–#23b), and two-pass stateful `verify-bucket-filter` (Law #23c), surfaced in CLI `--crunch`/`--prune-worst`/`--verify-filter` and Studio's zero-FFI `Column Cruncher (O9)` lower view.
+- **Recurrence / Priority:** E74, E46, E52, E103 — **P0 (Closed in Wave 6)**.
+- **Scenario:** `pod/lyop-e74-entry-feature-column-library` (now `:representable`)
 
 ### Gap 12 — Buying-power utilization time series, per-position notional cap & missed-trades ledger
 - **Evidence:** *Line Your Own Pockets* E52 (`17:14–19:16` Dave logs 0–100% buying-power utilization by symbol over time; `20:37–21:25` Dave adds a per-trade `max-money-at-work` cap so one tight-stop stock doesn't starve other signals; `21:25–22:40` Michael reconciles EOD **missed trades** rejected by buying-power exhaustion to compute counterfactual PnL).

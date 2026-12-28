@@ -149,7 +149,7 @@ jobs:
         run: |
           chmod +x target/plumbline-cli.com target/plumbline-studio.com
           sh -c './target/plumbline-cli.com scenarios' | tee /tmp/sc.out
-          grep -q "106/106 passed" /tmp/sc.out
+          grep -q "116/116 passed" /tmp/sc.out
           sh -c './target/plumbline-cli.com resolve DE0007164600' | grep -q "SAP SE"
           sh -c './target/plumbline-cli.com prices --base EUR' | grep -q "GBX"
           sh -c './target/plumbline-cli.com prices --isins DE0001102580 --base EUR' | grep -q "SINT"
@@ -178,7 +178,7 @@ jobs:
         run: |
           $sc = & .\target\plumbline-cli.com scenarios
           $sc
-          if (($sc -join "`n") -notmatch "106/106 passed") { throw "scenarios failed" }
+          if (($sc -join "`n") -notmatch "116/116 passed") { throw "scenarios failed" }
           $res = & .\target\plumbline-cli.com resolve DE0007164600
           $res
           if (($res -join "`n") -notmatch "SAP SE") { throw "resolve failed" }

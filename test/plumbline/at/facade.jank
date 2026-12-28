@@ -99,12 +99,24 @@
          vec)))
 
 (defn- select-combo!
-  "Opens a combo_search widget by label, clicks an option, and settles."
+  "Opens a combo_search widget by label, scrolls the popup if the desired option
+   lies below the initial 7-item fold (e.g. 8-item Lower View or 14-item Column),
+   clicks the option, and settles."
   [ctx combo-label option-label settle-frames]
-  (click! ctx combo-label)
-  (step! ctx 1)
-  (click! ctx option-label)
-  (step! ctx settle-frames))
+  (let [before (visible-labels ctx)]
+    (click! ctx combo-label)
+    (step! ctx 1)
+    (loop [tries 0]
+      (let [vis (visible-widgets ctx)
+            lbls (set (map :label vis))]
+        (when (and (not (contains? lbls option-label))
+                   (< tries 6))
+          (when-let [anchor (last (remove #(contains? before %) (map :label vis)))]
+            (td/wheel! anchor -4.0)
+            (step! ctx 2)
+            (recur (inc tries))))))
+    (click! ctx option-label)
+    (step! ctx settle-frames)))
 
 (defn select-preset!
   "Selects a preset instrument from Explorer's Presets selector."
@@ -243,6 +255,45 @@
   [ctx]
   (click! ctx "Run Plateau")
   (step! ctx 3))
+
+(defn select-strategy!
+  "Selects a Backtest strategy ('sma-crossover', 'ema-crossover', 'vwap-reversion', 'buy-and-hold', 'orb', 'expr')."
+  [ctx strat-label]
+  (select-combo! ctx "Strategy" strat-label 3))
+
+(defn select-crunch-column!
+  "Selects an entry feature column inside Column Cruncher (O9), e.g. ':rvol' or ':gap-pct'."
+  [ctx col-label]
+  (select-combo! ctx "Column" col-label 2))
+
+(defn select-crunch-buckets!
+  "Selects bucket count ('2', '3', '4', '5') inside Column Cruncher (O9)."
+  [ctx bucket-label]
+  (select-combo! ctx "Buckets" bucket-label 2))
+
+(defn exclude-worst-bucket!
+  "Clicks 'Exclude Worst' in Column Cruncher (O9) to stage a tail-prune filter preview."
+  [ctx]
+  (click! ctx "Exclude Worst")
+  (step! ctx 3))
+
+(defn keep-top-bucket!
+  "Clicks 'Keep Top' in Column Cruncher (O9) to stage a top-regime filter preview."
+  [ctx]
+  (click! ctx "Keep Top")
+  (step! ctx 3))
+
+(defn verify-crunch-filter!
+  "Clicks 'Verify Filter' in Column Cruncher (O9) to run stateful Shortcut-vs-Reality Diff."
+  [ctx]
+  (click! ctx "Verify Filter")
+  (step! ctx 3))
+
+(defn clear-crunch-filter!
+  "Clicks 'Clear Filter' in Column Cruncher (O9) to reset active filter preview and verified diff."
+  [ctx]
+  (click! ctx "Clear Filter")
+  (step! ctx 2))
 
 (defn screenshot!
   "Captures the current OpenGL framebuffer to PNG (or returns :err under :null backend)."

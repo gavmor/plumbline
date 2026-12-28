@@ -1,0 +1,316 @@
+(ns plumbline.core.features-laws-test
+  "Wave 6 (O9) executable algebraic & statistical law property tests (Laws #19-#24 & #23a-#23c)."
+  (:include "cmath")
+  (:require [plumbline.core.backtest :as bt]
+            [plumbline.core.feature-views :as fviews]
+            [plumbline.core.features :as feat]
+            [plumbline.core.model :as m]
+            [plumbline.core.result :as r]))
+
+(defn- approx= [a b eps]
+  (and (m/finite-num? a) (m/finite-num? b)
+       (<= (cpp/fabs (- (double a) (double b))) (double eps))))
+
+(defn- next-rng [seed]
+  (let [s' (mod (+ (* 1664525 (long seed)) 1013904223) 4294967296)]
+    [(/ (double s') 4294967296.0) s']))
+
+(defn- build-multi-session-bars
+  "Deterministic `n-days` x `bars-per-day` 5m XETR intraday series (winter 08:00Z = 09:00 CET)."
+  [n-days bars-per-day init-seed]
+  (let [base-t 1736841600.0] ;; 2025-01-14T08:00:00Z (09:00 CET)
+    (loop [d 0, px 100.0, seed init-seed, acc []]
+      (if (= d n-days)
+        (second (m/->candle-series acc))
+        (let [[ug s1] (next-rng seed)
+              gap     (- (* 0.06 ug) 0.02)
+              d-open  (max 10.0 (* px (+ 1.0 gap)))
+              day-t0  (+ base-t (* (double d) 86400.0))
+              [p-end s-end acc']
+              (loop [b 0, p d-open, sd s1, a acc]
+                (if (= b bars-per-day)
+                  [p sd a]
+                  (let [[u1 s2] (next-rng sd)
+                        [u2 s3] (next-rng s2)
+                        [u3 s4] (next-rng s3)
+                        drift   (- (* 0.016 u1) 0.007)
+                        o       p
+                        c       (max 5.0 (* o (+ 1.0 drift)))
+                        h       (+ (max o c) (* o (+ 0.002 (* 0.006 u2))))
+                        l       (max 1.0 (- (min o c) (* o (+ 0.002 (* 0.006 u2)))))
+                        vol     (double (+ 500.0 (* 2500.0 u3)))
+                        bar     (second (m/->candle {:t-sec    (+ day-t0 (* (double b) 300.0))
+                                                     :o o :h h :l l :c c :v vol
+                                                     :currency :EUR :mic :XETR}))]
+                    (recur (inc b) c s4 (conj a bar)))))]
+          (recur (inc d) p-end s-end acc'))))))
+
+(defn- scale-series [cs price-mult vol-mult]
+  (let [pm (double price-mult)
+        vm (double vol-mult)]
+    (second (m/->candle-series
+             (mapv (fn [b]
+                     (second (m/->candle {:t-sec (:t-sec b)
+                                          :o (* (:o b) pm) :h (* (:h b) pm)
+                                          :l (* (:l b) pm) :c (* (:c b) pm)
+                                          :v (* (:v b) vm)
+                                          :currency (:currency b) :mic (:mic b)})))
+                   (m/series-candles cs))))))
+
+(defn- gen-synthetic-trades
+  "Generates `n` closed trades with controlled features including heavy ties & nils."
+  [n seed]
+  (loop [i 0, sd seed, acc []]
+    (if (= i n)
+      acc
+      (let [[u1 s1] (next-rng sd)
+            [u2 s2] (next-rng s1)
+            ;; Create 30% exact ties on :rvol and 15% nils on :gap-pct
+            rvol    (cond (< u1 0.30) 1.5
+                          (< u1 0.60) 0.8
+                          :else (+ 0.5 (* 3.0 u1)))
+            gap     (when (>= u2 0.15) (- (* 0.06 u2) 0.02))
+            pnl     (+ (* 50.0 (- rvol 1.2)) (* 10.0 (- u2 0.5)))
+            rm      (/ pnl 100.0)]
+        (recur (inc i) s2
+               (conj acc {:side          :sell
+                          :t-sec         (+ 1736841600.0 (* (double i) 3600.0))
+                          :entry-t-sec   (+ 1736841600.0 (* (double i) 3600.0))
+                          :entry-bar-idx i
+                          :pnl           pnl
+                          :realized-r    rm
+                          :features      {:rvol          rvol
+                                          :gap-pct       gap
+                                          :minute-of-day (double (+ 540 (* 15 (mod i 6))))
+                                          :atr-pct       (+ 0.5 (* 1.5 u1))}}))))))
+
+(defn run-tests [check!]
+  ;; --- Law #19: Session/ORB Strict Causality ---
+  (let [cs0      (build-multi-session-bars 3 16 101)
+        bars0    (m/series-candles cs0)
+        cut-t    20
+        bars-mut (vec (map-indexed
+                       (fn [i b]
+                         (if (> i cut-t)
+                           (assoc b :o (* 2.5 (:o b)) :h (* 2.8 (:h b))
+                                    :l (* 2.1 (:l b)) :c (* 2.6 (:c b))
+                                    :v (* 9.0 (:v b)))
+                           b))
+                       bars0))
+        en0      (into [] (bt/indicator-xf {:fast-win 3 :slow-win 6 :or-minutes 15}) bars0)
+        en1      (into [] (bt/indicator-xf {:fast-win 3 :slow-win 6 :or-minutes 15}) bars-mut)
+        law19?   (every? (fn [i]
+                           (let [a (nth en0 i) b (nth en1 i)]
+                             (and (= (:clock a) (:clock b))
+                                  (= (:prior-session a) (:prior-session b))
+                                  (= (:opening-range a) (:opening-range b))
+                                  (= (:rvol-state a) (:rvol-state b))
+                                  (= (:bar-features a) (:bar-features b)))))
+                         (range (inc cut-t)))]
+    (check! "O9 Law #19: session-context-xf strictly causal (mutating bars > t never alters <= t)"
+            true law19?))
+
+  ;; --- Law #20: Opening-Range Lifecycle, Freeze Bit-Identity & Structural Stop Safety ---
+  (let [cs       (build-multi-session-bars 3 16 202)
+        bars     (m/series-candles cs)
+        enriched (into [] (bt/indicator-xf {:fast-win 3 :slow-win 6 :or-minutes 15}) bars)
+        ;; Each day has 16 x 5m bars: indices 0,1,2 -> session-minute 0,5,10 (:or/forming)
+        ;; indices 3..15 -> session-minute 15..75 (:or/frozen bit-identical)
+        day0-forming? (every? #(and (= :or/forming (first (:opening-range (nth enriched %))))
+                                    (nil? (bt/resolve-bar-field (nth enriched %) :or-high)))
+                              [0 1 2])
+        d0-frozen     (:opening-range (nth enriched 3))
+        day0-frozen?  (and (= :or/frozen (first d0-frozen))
+                           (every? #(= d0-frozen (:opening-range (nth enriched %)))
+                                   (range 3 16)))
+        day1-reset?   (and (= :or/forming (first (:opening-range (nth enriched 16))))
+                           (= :or/frozen  (first (:opening-range (nth enriched 19))))
+                           (not= d0-frozen (:opening-range (nth enriched 19))))
+        [_ orb-low-r] (bt/run-backtest {:strategy        :orb
+                                        :or-minutes      15
+                                        :initial-capital 10000.0
+                                        :base-ccy        :EUR
+                                        :risk            {:atr-win 5 :eval-mode :intraday-hl
+                                                          :stop [:or-low] :target [:r-mult 2.0]
+                                                          :sizing [:risk-r 0.01 {:max-notional-pct 0.5}]
+                                                          :exit {:eod-flat [:exchange-close :XETR]}}}
+                                       cs (constantly 1.0))
+        [_ orb-mid-r] (bt/run-backtest {:strategy        :orb
+                                        :or-minutes      15
+                                        :initial-capital 10000.0
+                                        :base-ccy        :EUR
+                                        :risk            {:atr-win 5 :eval-mode :intraday-hl
+                                                          :stop [:or-mid] :target [:none]
+                                                          :sizing [:risk-r 0.01 {:max-notional-pct 0.5}]
+                                                          :exit {:eod-flat [:exchange-close :XETR]}}}
+                                       cs (constantly 1.0))]
+    (check! "O9 Law #20: OR forming -> frozen bit-identical -> resets next session"
+            true (and day0-forming? day0-frozen? day1-reset?))
+    (check! "O9 Law #20: zero naked trades with [:or-low] and [:or-mid] structural stops"
+            true (and (:ok? (feat/check-o9-orb-laws orb-low-r))
+                      (:ok? (feat/check-o9-orb-laws orb-mid-r)))))
+
+  ;; --- Law #21: Entry Feature Snapshot Zero-Leak Conservation ---
+  (let [cs0      (build-multi-session-bars 3 20 303)
+        params   {:strategy        :sma-crossover
+                  :fast-win        3
+                  :slow-win        7
+                  :initial-capital 10000.0
+                  :base-ccy        :EUR
+                  :fill-timing     :next-open}
+        [_ res0] (bt/run-backtest params cs0 (constantly 1.0))
+        buys0    (vec (filter #(= :buy (:side %)) (:trades res0)))
+        first-b  (first buys0)
+        eb-idx   (:entry-bar-idx first-b)
+        ;; Mutate fill bar t's h/l/c/v while holding o[t] fixed
+        bars-m   (update (vec (m/series-candles cs0)) eb-idx
+                         (fn [b]
+                           (second (m/->candle {:t-sec (:t-sec b)
+                                                :o (:o b)
+                                                :h (* 1.35 (:o b))
+                                                :l (* 0.65 (:o b))
+                                                :c (* 1.25 (:o b))
+                                                :v (* 50.0 (:v b))
+                                                :currency (:currency b)
+                                                :mic (:mic b)}))))
+        cs-m     (second (m/->candle-series bars-m))
+        [_ res1] (bt/run-backtest params cs-m (constantly 1.0))
+        first-b1 (first (filter #(= :buy (:side %)) (:trades res1)))]
+    (check! "O9 Law #21: mutating fill bar h/l/c/v (keeping o[t] fixed) leaves (:features buy) invariant"
+            true (and (some? first-b)
+                      (= (:features first-b) (:features first-b1))))
+    (check! "O9 Law #21: closed sell trade carries bit-identical :features to opening buy"
+            true (:ok? (feat/check-o9-orb-laws res0))))
+
+  ;; --- Law #22: Partition Conservation, Tie-Safety & Degenerate Totality ---
+  (let [all-ok?
+        (every? (fn [seed]
+                  (let [trs (gen-synthetic-trades 40 seed)
+                        c1  (feat/crunch-column trs :rvol {:buckets 4 :m-tested 4})
+                        c2  (feat/crunch-column trs :gap-pct {:buckets 4 :m-tested 4})]
+                    (and (:ok? (feat/check-o9-cruncher-laws c1 trs))
+                         (:ok? (feat/check-o9-cruncher-laws c2 trs)))))
+                [11 22 33 44 55 66 77 88])
+        ;; Degenerate totality checks: N=0, N=1, all-nil, all-tied
+        c-empty (feat/crunch-column [] :rvol {:buckets 4})
+        c-one   (feat/crunch-column (gen-synthetic-trades 1 7) :rvol {:buckets 4})
+        c-nil   (feat/crunch-column [{:side :sell :pnl 10.0 :features {:gap-pct nil}}
+                                     {:side :sell :pnl -5.0 :features {:gap-pct nil}}]
+                                    :gap-pct {:buckets 4})
+        c-tied  (feat/crunch-column [{:side :sell :pnl 10.0 :features {:rvol 1.0}}
+                                     {:side :sell :pnl -5.0 :features {:rvol 1.0}}
+                                     {:side :sell :pnl 20.0 :features {:rvol 1.0}}]
+                                    :rvol {:buckets 4})]
+    (check! "O9 Law #22: partition conservation & strict tie-safe separation across 8 seeds"
+            true all-ok?)
+    (check! "O9 Law #22: degenerate inputs (N=0, N=1, all-nil, all-tied) return tagged :crunch/insufficient-buckets"
+            [:empty-trades :all-values-tied :all-values-missing :all-values-tied]
+            [(get-in c-empty [:status 1 :reason])
+             (get-in c-one   [:status 1 :reason])
+             (get-in c-nil   [:status 1 :reason])
+             (get-in c-tied  [:status 1 :reason])])
+    (check! "O9 Law #22: bucket-filter->expr rejects insufficient buckets with [:err :insufficient-buckets]"
+            :insufficient-buckets
+            (get-in (feat/bucket-filter->expr :gap-pct :exclude-worst c-nil) [1 :code])))
+
+  ;; --- Law #23a: Preview Exactness, AST Equivalence & Interval Simplifier ---
+  (let [trs      (gen-synthetic-trades 40 99)
+        cr       (feat/crunch-column trs :rvol {:buckets 4 :m-tested 1})
+        [ok? pr] (feat/preview-bucket-filter trs :rvol :exclude-worst cr)
+        worst-b  (nth (:buckets cr) (:worst-bucket cr))
+        ;; Verify exact subtraction of worst bucket count & PnL from valid totals
+        exact-n? (= (:count (:after pr)) (- (:count (:before-valid pr)) (:count worst-b)))
+        exact-p? (approx= (:total-pnl (:after pr))
+                          (- (double (:total-pnl (:before-valid pr))) (double (:total-pnl worst-b)))
+                          1e-6)
+        ;; Interval simplifier tightening + contradiction rejection
+        [ok-s simp] (feat/simplify-and-clauses [[:gt :rvol 1.2] [:gt :rvol 1.5] [:lt :gap-pct 0.05] [:lte :gap-pct 0.03]])
+        [err-c contra] (feat/simplify-and-clauses [[:gt :rvol 2.0] [:lt :rvol 1.0]])]
+    (check! "O9 Law #23a: preview-bucket-filter subtracts exact worst bucket count & PnL"
+            true (and (= :ok ok?) exact-n? exact-p?))
+    (check! "O9 Law #23a: simplify-and-clauses tightens redundant bounds without inflating DoF"
+            true (and (= :ok ok-s)
+                      (= 2 (:dof simp))
+                      (= [[:lte :gap-pct 0.03] [:gt :rvol 1.5]] (:clauses simp))))
+    (check! "O9 Law #23a: simplify-and-clauses rejects contradictory bounds with :contradictory-filter-bounds"
+            [:err :contradictory-filter-bounds]
+            [err-c (:code contra)]))
+
+  ;; --- Law #23b: strategy->expr Desugaring Identity (By Construction) ---
+  (let [cs       (build-multi-session-bars 4 20 404)
+        base-p   {:initial-capital 10000.0 :base-ccy :EUR :fast-win 3 :slow-win 8
+                  :z-band 0.005 :or-minutes 15 :fee-bps 5.0 :slippage-bps 2.0}
+        strats   [:sma-crossover :ema-crossover :vwap-reversion :buy-and-hold :orb]
+        law23b?  (every? (fn [sk]
+                           (let [p1      (assoc base-p :strategy sk)
+                                 p2      (bt/strategy->expr p1)
+                                 [ok1 r1] (bt/run-backtest p1 cs (constantly 1.0))
+                                 [ok2 r2] (bt/run-backtest p2 cs (constantly 1.0))]
+                             (and (= :ok ok1) (= :ok ok2)
+                                  (= :expr (:strategy p2))
+                                  (= (:trades r1) (:trades r2))
+                                  (= (:kpis r1) (:kpis r2)))))
+                         strats)]
+    (check! "O9 Law #23b: strategy->expr produces bit-identical trades & KPIs for all 5 built-in strategies"
+            true law23b?))
+
+  ;; --- Law #23c: Verify-Filter Soundness ---
+  (let [cs       (build-multi-session-bars 5 20 505)
+        spec     {:strategy        :sma-crossover
+                  :fast-win        3
+                  :slow-win        7
+                  :initial-capital 10000.0
+                  :base-ccy        :EUR}
+        [_ bres] (bt/run-backtest spec cs (constantly 1.0))
+        closed   (vec (filter #(some? (:pnl %)) (:trades bres)))
+        cr       (feat/crunch-column closed :vwap-dist-bps {:buckets 3 :m-tested 1})
+        [ok? vr] (feat/verify-bucket-filter spec cs (constantly 1.0) :vwap-dist-bps :exclude-worst cr)
+        clause   (:clause vr)
+        v-buys   (filter #(= :buy (:side %)) (get-in vr [:verified :trades]))
+        sound?   (and (= :ok ok?)
+                      (every? #(bt/eval-expr clause (or (:features %) {})) v-buys))]
+    (check! "O9 Law #23c: every trade opened in verify-bucket-filter satisfies (bt/eval-expr clause (:features tr))"
+            true sound?))
+
+  ;; --- Law #24: Scale Invariance of All 11 Dimensionless Features ---
+  (let [cs0       (build-multi-session-bars 3 16 606)
+        cs-scaled (scale-series cs0 7.3 4.2)
+        en0       (into [] (bt/indicator-xf {:fast-win 3 :slow-win 6 :or-minutes 15}) (m/series-candles cs0))
+        en1       (into [] (bt/indicator-xf {:fast-win 3 :slow-win 6 :or-minutes 15}) (m/series-candles cs-scaled))
+        dimless   [:gap-pct :gap-atr :or-range-pct :or-dist-atr :rvol :cum-rvol
+                   :vwap-dist-bps :atr-pct :bar-range-atr :day-range-pos :trend-slope-atr]
+        inv?      (every? (fn [i]
+                            (let [f0 (bt/extract-bar-features (nth en0 i))
+                                  f1 (bt/extract-bar-features (nth en1 i))]
+                              (every? (fn [k]
+                                        (let [a (get f0 k) b (get f1 k)]
+                                          (if (and (nil? a) (nil? b))
+                                            true
+                                            (approx= a b 1e-7))))
+                                      dimless)))
+                          (range (count en0)))]
+    (check! "O9 Law #24: all 11 dimensionless features invariant under price*7.3 & volume*4.2 scaling"
+            true inv?))
+
+  ;; --- Pure Feature Views Sanity ---
+  (let [trs   (gen-synthetic-trades 30 707)
+        all-r (feat/crunch-all-columns trs {:buckets 4})
+        rv    (fviews/cruncher-rank-view all-r)
+        bv    (fviews/cruncher-buckets-view (get-in all-r [:by-col :rvol]))
+        [_ pr] (feat/preview-bucket-filter trs :rvol :exclude-worst (get-in all-r [:by-col :rvol]))
+        pv    (fviews/filter-preview-view pr nil)]
+    (check! "O9 feature-views: rank, buckets, and filter-preview projections succeed cleanly"
+            true (and (= 14 (count rv))
+                      (:ok? bv)
+                      (string? (:summary-line pv))
+                      (string? (:rule-line pv))))))
+
+(defn -main [& _args]
+  (let [failed (atom 0)]
+    (run-tests (fn [l e a]
+                 (if (= e a)
+                   (println "ok  " l)
+                   (do (swap! failed inc)
+                       (println "FAIL" l "expected" (pr-str e) "got" (pr-str a))))))
+    (when (pos? @failed)
+      (cpp/std.exit 1))))

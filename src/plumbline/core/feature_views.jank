@@ -1,0 +1,134 @@
+(ns plumbline.core.feature-views
+  "Pure EDN view projections for Wave 6 (O9) Column Cruncher (zero ImGui/C++ imports).
+   Shared by plumbline-cli and plumbline-studio."
+  (:require [plumbline.core.features :as feat]
+            [plumbline.core.model :as m]))
+
+(defn- fmt-num [v fmt-str]
+  (if (and (some? v) (m/finite-num? v))
+    (format fmt-str (double v))
+    "-"))
+
+(defn fmt-feature-val
+  "Formats a feature value cleanly according to its starter-column unit."
+  [col-kw v]
+  (if-not (and (some? v) (m/finite-num? v))
+    "-"
+    (let [{:keys [unit fmt]} (feat/column-spec col-kw)
+          d (double v)]
+      (case unit
+        :frac (format fmt (* 100.0 d))
+        (format fmt d)))))
+
+(defn cruncher-rank-view
+  "Projects `crunch-all-columns` output into a display-ready ranked table vector."
+  [all-res]
+  (mapv (fn [{:keys [col label status valid-count missing-count k crunch-score
+                     spearman-rho welch-t split-flip?]}]
+          (let [ok? (= :crunch/ok (first status))]
+            {:col            col
+             :col-str        (str col)
+             :label          label
+             :status-str     (if ok?
+                               (str k " buckets")
+                               (str "Insufficient (" (name (or (:reason (second status)) :unknown)) ")"))
+             :score          (double (or crunch-score 0.0))
+             :score-str      (if ok? (format "{:.2f}" (double crunch-score)) "-")
+             :spearman-str   (fmt-num spearman-rho "{:+.2f}")
+             :welch-t-str    (if ok? (format "{:+.2f}" (double (or welch-t 0.0))) "-")
+             :split-str      (cond
+                               (not ok?)    "-"
+                               split-flip?  "FLIP"
+                               :else        "OK")
+             :valid-miss-str (str valid-count "/" missing-count)
+             :ok?            ok?}))
+        (or (:ranked all-res) [])))
+
+(defn cruncher-buckets-view
+  "Projects one `crunch-column` result into chart arrays + formatted breakdown rows."
+  [{:keys [col status valid-count missing-count closed-count buckets
+           best-bucket worst-bucket spearman-rho welch-t t-hurdle crunch-score]
+    :as col-res}]
+  (let [ok?   (= :crunch/ok (first status))
+        rows  (mapv (fn [{:keys [bucket-idx label min-val max-val count win-rate-pct
+                                 avg-r total-pnl avg-pnl ex-top-1-pnl outlier-dependent? low-n?]}]
+                      (let [metric (if (some? avg-r) (double avg-r) (double (or avg-pnl 0.0)))
+                            tag    (cond
+                                     (= bucket-idx best-bucket)  "TOP"
+                                     (= bucket-idx worst-bucket) "WORST"
+                                     :else                       "")]
+                        {:bucket-idx         bucket-idx
+                         :label              (if (seq tag) (str label " [" tag "]") label)
+                         :range-str          (str (fmt-feature-val col min-val) " .. " (fmt-feature-val col max-val))
+                         :count              count
+                         :win-rate-str       (fmt-num win-rate-pct "{:.1f}%")
+                         :avg-r-str          (fmt-num avg-r "{:+.2f}R")
+                         :avg-pnl-str        (fmt-num avg-pnl "{:+.2f}")
+                         :total-pnl-str      (fmt-num total-pnl "{:+.2f}")
+                         :ex-top-1-str       (fmt-num ex-top-1-pnl "{:+.2f}")
+                         :metric-val         metric
+                         :outlier-dependent? (boolean outlier-dependent?)
+                         :low-n?             (boolean low-n?)}))
+                    (or buckets []))
+        reason-kw (when-not ok? (:reason (second status)))
+        disabled-reason
+        (when-not ok?
+          (case reason-kw
+            :empty-trades       "0 closed trades — cannot form buckets"
+            :all-values-missing (str "Insufficient Buckets (all-values-missing: 0 valid / "
+                                     missing-count " missing — requires >= 2 sessions)")
+            :all-values-tied    (str "Insufficient Buckets (all-values-tied: " valid-count
+                                     " identical values — cannot split)")
+            "Insufficient buckets (< 2 distinct groups)"))]
+    {:col             col
+     :ok?             ok?
+     :disabled-reason disabled-reason
+     :valid-count     (long (or valid-count 0))
+     :missing-count   (long (or missing-count 0))
+     :closed-count    (long (or closed-count 0))
+     :score-str       (if ok? (format "{:.2f}" (double (or crunch-score 0.0))) "-")
+     :spearman-str    (fmt-num spearman-rho "{:+.2f}")
+     :welch-t-str     (if ok? (format "{:+.2f} (hurdle {:.2f})" (double (or welch-t 0.0)) (double (or t-hurdle 1.96))) "-")
+     :rows            rows
+     :chart-xs        (mapv #(double (inc (:bucket-idx %))) rows)
+     :chart-ys        (mapv :metric-val rows)}))
+
+(defn filter-preview-view
+  "Projects Stage-1 `preview-bucket-filter` and optional Stage-3 `verify-bucket-filter`
+   results into crisp human/Studio summary lines."
+  [preview-res verified-res]
+  (when preview-res
+    (let [{:keys [col mode clause before after delta-count delta-pnl delta-avg-r cliff-check]} preview-res
+          before-line (format "Before vs After (In-Sample Shortcut): {} -> {} trades ({:+d}) | PnL {:+.2f} -> {:+.2f} ({:+.2f}) | Avg R {} -> {}"
+                              (long (:count before))
+                              (long (:count after))
+                              (long delta-count)
+                              (double (:total-pnl before))
+                              (double (:total-pnl after))
+                              (double delta-pnl)
+                              (fmt-num (:avg-r before) "{:+.2f}R")
+                              (fmt-num (:avg-r after) "{:+.2f}R"))
+          rule-line   (str "Rule (:expr " (name mode) " on " (str col) "): " (pr-str clause))
+          cliff-line  (case (first cliff-check)
+                        :cliff/detected "Cliff Check: WARNING — ±10% IQR threshold cliff detected"
+                        :cliff/ok       "Cliff Check: OK (±10% IQR stable)"
+                        :cliff/skipped  (str "Cliff Check: skipped (" (name (second cliff-check)) ")")
+                        nil)
+          ver-line    (when verified-res
+                        (let [{:keys [baseline projected verified diff entry-filter-dof]} verified-res]
+                          (format "Verified Stateful Reality (Shortcut vs Reality Diff): {} trades (unlocked {:+d} vs shortcut) | PnL {:+.2f} (vs base {:+.2f}, vs shortcut {:+.2f}) | DD {:+.2f}% | DoF {}"
+                                  (long (:count verified))
+                                  (long (:unlocked-trade-delta diff))
+                                  (double (:total-pnl verified))
+                                  (double (:delta-pnl-vs-base diff))
+                                  (double (:delta-pnl-vs-proj diff))
+                                  (double (:delta-dd-vs-base diff))
+                                  (long entry-filter-dof))))
+          ver-rule    (when verified-res
+                        (str "Synthesized :expr :buy => " (pr-str (:buy verified-res))))]
+      {:summary-line  before-line
+       :rule-line     rule-line
+       :cliff-line    cliff-line
+       :verified-line ver-line
+       :verified-rule ver-rule
+       :delta-avg-r   delta-avg-r})))

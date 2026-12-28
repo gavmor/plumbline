@@ -125,6 +125,35 @@
              :v 10000.0 :currency :USD :mic :IEX}))
         (range 10)))
 
+(defn- two-session-gap-orb-candles
+  "Deterministic 2-session XETR 5m series for closing Gap #10:
+   Day 1 (2025-01-14 09:00..16:55 CET) closes at 100.0 (:prior/none -> 0 trades);
+   Day 2 (2025-01-15 09:00..16:55 CET) gaps +2% to 102.0, forms 15m OR high=103.0,
+   breaks above :or-high at 09:30 CET (:minute-of-day 570), and exits at 15:55 CET (955)."
+  []
+  (let [d1 1736841600.0
+        d2 1736928000.0
+        day1 (mapv (fn [i]
+                     {:t-sec (+ d1 (* (double i) 300.0))
+                      :o 100.0 :h 100.4 :l 99.6 :c 100.0 :v 1000.0
+                      :currency :EUR :mic :XETR})
+                   (range 96))
+        day2 (mapv (fn [i]
+                     (let [t (+ d2 (* (double i) 300.0))
+                           m (* i 5)]
+                       (cond
+                         (< m 15) {:t-sec t :o 102.0 :h (if (= i 1) 103.0 102.8) :l 101.5 :c 102.5
+                                   :v 3000.0 :currency :EUR :mic :XETR}
+                         (< m 30) {:t-sec t :o 102.5 :h 102.9 :l 102.1 :c 102.7
+                                   :v 1500.0 :currency :EUR :mic :XETR}
+                         (= m 30) {:t-sec t :o 102.8 :h 103.6 :l 102.7 :c 103.4
+                                   :v 2800.0 :currency :EUR :mic :XETR}
+                         :else    (let [o (+ 103.5 (min 3.0 (* 0.04 (- i 6))))]
+                                    {:t-sec t :o o :h (+ o 0.3) :l (- o 0.1) :c (+ o 0.1)
+                                     :v 1200.0 :currency :EUR :mic :XETR}))))
+                   (range 96))]
+    (into day1 day2)))
+
 ;; ---------- Single-Sourced 24-Scenario Catalog (Real App Contexts) ----------
 
 (defn build-catalog
@@ -377,21 +406,24 @@
 
    {:name      "pod/lyop-e74-entry-feature-column-library"
     :source    "LYoP E74 (05:31-06:46) & E46 — Dave: reusable entry feature column library & bucket cruncher"
-    :status    :gap
-    :gaps      [{:id 11 :code :gap/entry-feature-column-library
-                 :summary "Trades carry no :features snapshot at entry and no quantile bucket slicer exists"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
     :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
                 {:type :exp/set-strategy :strategy {:name :vwap-reversion :params {:z-band 0.004}}}
                 {:type :exp/run}]
-    ;; GAP #11: trade records lack :features map and result lacks :column-buckets slicer output
+    ;; REPRESENTABLE (Wave 6 O9 closed Gap #11): every trade carries causal 14-column :features
+    ;; snapshot and single-run result includes :column-buckets ranked across all 14 starter columns
     :expect    (fn [s]
                  (let [res (:last-result s)
-                       tr  (first (:trades res))]
+                       tr  (first (:trades res))
+                       cb  (:column-buckets res)]
                    (and (some? tr)
-                        (nil? (:features tr))
-                        (nil? (:column-buckets res)))))}
+                        (map? (:features tr))
+                        (= 14 (count (:features tr)))
+                        (map? cb)
+                        (= 14 (count (:ranked cb))))))}
 
    {:name      "pod/lyop-e74-bite-sized-batch-validation"
     :source    "LYoP E74 (15:47-16:40) — Dave: validate a bite-sized data chunk before committing a large import"
@@ -436,23 +468,32 @@
 
    {:name      "pod/lyop-e74-orb-gap-and-time-of-day-fields"
     :source    "LYoP E74 (34:34-37:03) — Michael: ORB starter skeleton requires prior close/gap %, time-of-day, OR high"
-    :status    :gap
-    :gaps      [{:id 10 :code :gap/orb-session-and-gap-primitives
-                 :summary "indicator-xf lacks :prev-day-close, :gap-pct, :minute-of-day, :or-high/:or-low, and :rvol"}]
+    :status    :representable
+    :gaps      []
     :context   :experiment
     :init      exp-init
-    :cmds      [{:type :exp/load-sample-candles :isin "DE0007164600" :mic :XETR :interval "5m"}
+    :cmds      [{:type :exp/set-candles :candles (two-session-gap-orb-candles)}
                 {:type :exp/set-strategy
                  :strategy {:name   :expr
                             :buy    [:and [:gt :gap-pct 0.01]
                                           [:gte :minute-of-day 570]
+                                          [:lt :minute-of-day 955]
                                           [:gt :c :or-high]]
                             :sell   [:gte :minute-of-day 955]
-                            :params {}}}
+                            :params {:or-minutes 15}}}
+                {:type :exp/set-execution :patch {:fee-bps 0.0 :slippage-bps 0.0}}
                 {:type :exp/run}]
-    ;; GAP #10: :gap-pct / :minute-of-day / :or-high evaluate to nil in eval-expr -> 0 trades
+    ;; REPRESENTABLE (Wave 6 O9 closed Gap #10): Day 1 stays flat (:prior/none), Day 2 +2% gap
+    ;; breaks above frozen :or-high at 09:30 CET (minute-of-day 570) and exits at 15:55 CET (955)
     :expect    (fn [s]
-                 (= 0 (get-in s [:last-result :kpis :trade-count])))}
+                 (let [res  (:last-result s)
+                       kpis (:kpis res)
+                       buy  (first (filter #(= :buy (:side %)) (:trades res)))
+                       sell (first (filter #(= :sell (:side %)) (:trades res)))]
+                   (and (= 1 (:trade-count kpis))
+                        (= 1 (:closed-trade-count kpis))
+                        (>= (double (:t-sec buy)) 1736928000.0)
+                        (pos? (double (:pnl sell))))))}
 
    {:name      "pod/lyop-e111-outlier-removal-sensitivity"
     :source    "LYoP E111 & E103 (21:22) — Dave & Michael: check if edge collapses after dropping top outlier trade(s)"
