@@ -1,0 +1,1015 @@
+(ns plumbline.core.studio-views
+  "Pure Initial Encoding for Plumbline Studio views (RFC #10 / Kit 0.4.11).
+
+   Architectural invariants:
+   - Zero `plot_bridge.hpp` / `ui.*` / C++ imports: 100% pure data projection.
+   - Zero `case` / `for` / `doseq` macros: uses `mapv`, `keep`, `map-indexed`,
+     and flat HashMap dispatch tables.
+   - Zero stateful closures or imperative callbacks inside view trees
+     (strictly Applicative Hiccup + first-class `kit.ui-facade` descriptors
+     and surfaces, directly traversable via `kit.ui-tree/collect-descriptors`
+     and `kit.ui-tree/collect-surfaces`)."
+  (:require [clojure.string :as str]
+            [kit.ui-facade :as facade]
+            [plumbline.core.excursion-views :as excv]
+            [plumbline.core.feature-views :as fviews]
+            [plumbline.core.model :as m]
+            [plumbline.core.result :as r]
+            [plumbline.core.transport-sm :as sm]
+            [plumbline.core.ui-surfaces :as surf]
+            [plumbline.core.validation-views :as valv]
+            [plumbline.core.venue :as venue]))
+
+(def error-modal-title "Network Error Details")
+
+;; ---------- Pure shared selectors & formatting helpers ----------
+
+(defn selected-isin [st]
+  (let [s (str/trim (or (:selected-inst st) ""))]
+    (or (first (str/split s #" ")) "DE0007164600")))
+
+(defn parse-o9-col-kw [s]
+  (let [t (str/trim (str (or s ":rvol")))]
+    (keyword (if (str/starts-with? t ":") (subs t 1) t))))
+
+(defn parse-o9-buckets [s]
+  (let [d (m/parse-double-str (str/trim (str (or s "4"))))]
+    (max 2 (min 10 (long (or d 4))))))
+
+(defn active-stop-atr-val [st]
+  (let [stop (get-in st [:bt-result :risk :stop])]
+    (when (and (vector? stop) (contains? #{:atr :trailing-atr} (first stop)))
+      (double (second stop)))))
+
+(defn available-venue-mics [st instrument]
+  (let [cur-isin (selected-isin st)
+        inst-d   (when (m/instrument? instrument) (m/instrument-data instrument))
+        mq       (filter #(= cur-isin (:isin %))
+                         (or (get-in st [:tx :slots :mifid-quotes :data :valid]) []))
+        mics     (concat [(:selected-mic st)]
+                         (map (comp name :mic) mq)
+                         (map (comp name :mic) (or (:listings inst-d) [])))]
+    (vec (distinct (remove str/blank? mics)))))
+
+(defn available-candle-currencies [st cs]
+  (let [meta-m  (when cs (m/series-meta cs))
+        sel-ccy (when-let [c (:selected-currency meta-m)] (name c))
+        dropped (map (comp name :currency) (or (:dropped-series meta-m) []))
+        exp-ccy (when (= :explicit (first (:currency-mode st)))
+                  (name (second (:currency-mode st))))
+        seen    (remove str/blank? (concat [sel-ccy exp-ccy] dropped))
+        extras  (if (seq seen) seen ["EUR" "GBP" "USD"])]
+    (vec (distinct (cons "Auto" extras)))))
+
+(defn resolve-selected-replay-trade [st o7]
+  (let [flt-k (surf/label->leak-reel-key (:bt-leak-filter st))
+        reel  (excv/filter-leak-reel (:forensic-trades o7) flt-k)
+        n     (count reel)
+        idx   (if (pos? n)
+                (min (dec n) (max 0 (long (:bt-selected-trade-idx st))))
+                0)]
+    {:reel  reel
+     :count n
+     :idx   idx
+     :trade (when (pos? n) (nth reel idx))}))
+
+(def ^:private trade-filter-fns
+  {"Gaps"    (fn [trades] (filterv #(= :gap-stop (:exit-reason %)) trades))
+   "Worst R" (fn [trades]
+               (->> trades
+                    (filter #(some? (:realized-r %)))
+                    (sort-by #(double (:realized-r %)))
+                    vec))})
+
+(defn filter-bt-trades [trades mode]
+  ((get trade-filter-fns mode vec) trades))
+
+(defn- ui-dash [s]
+  (if (or (nil? s) (= s "—")) "-" s))
+
+(defn- fmt-r-cell [v]
+  (if (number? v) (format "{:+.2f}R" (double v)) "-"))
+
+(defn- fmt-opt-2f [v]
+  (if (and (some? v) (m/finite-num? v))
+    (format "{:.2f}" (double v))
+    "N/A"))
+
+(defn- format-safe-query [q]
+  (when (seq q)
+    (str "?" (str/join "&" (map (fn [[k v]] (str k "=" v)) (sort-by first q))))))
+
+(defn- pct-cell [q]
+  (let [pct (:daily-pct q)]
+    (if (nil? pct)
+      "-"
+      (if (>= pct 0.0)
+        [:text-colored [0.12 0.56 0.28] (ui-dash (sm/project-daily-pct q))]
+        [:text-colored [0.78 0.18 0.18] (ui-dash (sm/project-daily-pct q))]))))
+
+(defn- controls-by-ids [surface ids]
+  (vec (keep #(surf/control-by-id surface %) ids)))
+
+;; ---------- Shared Monoidal Amber Warning Banner ----------
+
+(defn view-warnings-banner
+  "Pure Hiccup projection of monoidal warning badges + wrapped descriptions."
+  [warnings]
+  (when (seq warnings)
+    (into [:<>]
+          (mapv (fn [{:keys [code msg]}]
+                  [:row
+                   [:badge [0.85 0.56 0.10] (str "WARN: " (name (or code :warning)))]
+                   [:plumbline/text-wrapped {:color [0.72 0.44 0.08]} (str msg)]])
+                warnings))))
+
+;; ---------- Top Bar, Error Modal & Instrument Bar ----------
+
+(defn- view-error-entry [idx {:keys [slot status code message service url query retry-after hint]}]
+  [:<>
+   (when (pos? idx) [:sep])
+   [:plumbline/bold-colored
+    {:color [0.80 0.25 0.18]}
+    (str "Slot: " (name slot)
+         (when service (str " (" (name service) ")"))
+         (if status (str "  |  HTTP " status) (str "  |  " (name (or code :net-error)))))]
+   [:plumbline/text-wrapped {:color [0.80 0.25 0.18]} (str "Error: " message)]
+   (when url
+     [:plumbline/text-wrapped {:color [0.45 0.48 0.52]}
+      (str "Endpoint: " url (or (format-safe-query query) ""))])
+   (when retry-after
+     [:text-colored [0.72 0.46 0.14] (str "Retry-After: " retry-after "s")])
+   (when hint
+     [:plumbline/text-wrapped {:color [0.20 0.46 0.68]} (str "Hint: " hint)])])
+
+(defn view-error-modal
+  "Pure Hiccup projection for the Network Error Details modal."
+  [st]
+  (let [errs   (sm/project-error-entries (:tx st))
+        ms     (surf/error-modal-surface st)
+        list-h (min 360.0 (+ 24.0 (* 122.0 (count errs))))]
+    [:plumbline/popup-modal {:title error-modal-title}
+     (if (empty? errs)
+       [:text "No active network errors."]
+       [:<>
+        [:plumbline/text-wrapped {:color [0.45 0.48 0.52]}
+         "One or more Sparcero API requests failed. Request URLs below exclude API tokens."]
+        [:spacer 4.0]
+        (into [:pane {:id "net-err-list" :w 640.0 :h list-h :border? true :scroll? true}]
+              (vec (map-indexed view-error-entry errs)))])
+     [:spacer 4.0]
+     [:text-colored [0.45 0.48 0.52]
+      "Tip: launch with KIT_DEBUG=1 or PLUMBLINE_DEBUG=1 for milestones, state notices, and UI breadcrumbs."]
+     [:sep]
+     [:plumbline/row-surface {:order [:err-retry-all :err-dismiss :err-close]} ms]]))
+
+(defn view-top-bar
+  "Pure Hiccup + `kit.ui-facade` projection for the Studio top status bar."
+  [st]
+  (let [badge-info (sm/project-connection-badge (:token st) (:tx st))
+        tel        (get-in st [:tx :telemetry])
+        dark?      (boolean (:dark? st))
+        ts         (surf/top-bar-surface st)
+        err-tip    (sm/project-error-tooltip (:tx st))
+        status-el  (cond
+                     (= :error (:kind badge-info))
+                     [:<>
+                      (surf/control-by-id ts :top-net-error)
+                      (when err-tip [:tooltip err-tip])]
+
+                     (:urgent? badge-info)
+                     [:<>
+                      [:badge [0.80 0.25 0.18] (:label badge-info)]
+                      (when err-tip [:tooltip err-tip])]
+
+                     :else
+                     [:<>
+                      [:badge (if dark? [0.24 0.28 0.34] [0.82 0.84 0.87])
+                       (:label badge-info)]
+                      (when (= :sample (:kind badge-info))
+                        [:tooltip "Running on offline sample fixtures. Set SPARCERO_API_TOKEN or click API Token for live data."])])]
+    [:<>
+     [:row
+      [:plumbline/bold-text "PLUMBLINE STUDIO"]
+      [:plumbline/hspacer {:w 8.0}]
+      status-el
+      [:text-colored [0.45 0.48 0.52]
+       (str "  304 hits: " (:hits-304 tel) "  RX: " (:bytes-rx tel) " B")]
+      [:plumbline/hspacer {:w 12.0}]
+      (surf/control-by-id ts :top-refresh)
+      (surf/control-by-id ts :top-toggle-token)
+      (surf/control-by-id ts :top-toggle-theme)
+      (surf/control-by-id ts :top-screensaver)]
+     (view-error-modal st)
+     (when (:show-token-box? st)
+       [:row
+        (surf/control-by-id ts :top-token-input)
+        (surf/control-by-id ts :top-apply-token)])
+     [:sep]]))
+
+(defn view-instrument-bar
+  "Pure Hiccup + `kit.ui-facade/surface` projection for the persistent Instrument selector."
+  [st]
+  [:<>
+   [:plumbline/row-surface {:order [:inst-isin :inst-go :inst-presets :inst-base-ccy]}
+    (surf/instrument-bar-surface st)]
+   (when-let [err (:inst-input-err st)]
+     [:text-colored [0.80 0.25 0.18] (str "Invalid ISIN: " err)])])
+
+(defn view-nav-tabs
+  "Pure `:tab-bar` projection holding the 4 `:mode` nav-tab descriptors."
+  [st]
+  [:tab-bar {:id "main-tabs" :sync-id (:sync-tab st)}
+   (surf/main-nav-tabs st)])
+
+(defn view-studio-header
+  "Composes top bar, persistent instrument selector, and navigation tabs."
+  [st]
+  [:<>
+   (view-top-bar st)
+   (view-instrument-bar st)
+   (view-nav-tabs st)])
+
+;; ---------- Tab 1: Multi-Venue & ISIN Explorer ----------
+
+(defn- mifid-venue-row [base-ccy-str q]
+  (let [nat  (:price q)
+        conv (:converted q)]
+    [:tr
+     (name (:mic q))
+     (or (:isin q) "-")
+     (str (format "{:.2f} {}" (double (:amount nat)) (name (:currency nat)))
+          (when (= :GBX (:raw-currency nat)) " (GBX)"))
+     (pct-cell q)
+     (format "{:.2f} {}" (double (get-in conv [:price :amount])) base-ccy-str)
+     (if (= "identity" (:fx-source conv))
+       "1.0000 (native)"
+       (str (:fx-as-of conv) " " (:fx-source conv)))
+     (str (name (or (get-in q [:provenance :source]) :sample))
+          "  t=" (long (:t-sec q)))]))
+
+(defn- iex-quote-row [q]
+  [:tr
+   (:symbol q)
+   (format "{:.2f}" (double (get-in q [:price :amount])))
+   (if (and (:bid q) (:ask q))
+     (format "{:.2f} / {:.2f}"
+             (double (get-in q [:bid :amount]))
+             (double (get-in q [:ask :amount])))
+     "-")
+   (pct-cell q)
+   (name (:session q))])
+
+(defn- listing-row [inst-d l]
+  [:tr
+   (name (:mic l))
+   (:ticker l)
+   (name (:currency l))
+   (or (:origin l) "-")
+   (str (or (:composite-figi inst-d) "-")
+        " / " (or (:share-class-figi inst-d) "-"))])
+
+(defn- fx-rate-row [fx]
+  [:tr
+   (str (name (:base fx)) "/" (name (:quote fx)))
+   (format "{:.4f}" (double (:rate fx)))
+   (:as-of-date fx)
+   (str (:source fx)
+        (when (:via fx) (str " (via " (name (:via fx)) ")")))])
+
+(defn view-explorer-tab
+  "Pure Hiccup projection for Tab 1: Multi-Venue & ISIN Explorer."
+  [st data layout]
+  (let [cur-isin   (selected-isin st)
+        instrument (:instrument data)
+        warnings   (:inst-warnings data)
+        inst-d     (when (m/instrument? instrument) (m/instrument-data instrument))
+        fx-rates   (or (get-in st [:tx :slots :fx :data :valid]) [])
+        fx-idx     (venue/build-fx-index fx-rates)
+        base-ccy   (keyword (:base-ccy st))
+        all-mq     (or (get-in st [:tx :slots :mifid-quotes :data :valid]) [])
+        filtered   (filter #(= cur-isin (:isin %)) all-mq)
+        cmp        (venue/compare-venues fx-idx base-ccy filtered)
+        iex-qs     (or (get-in st [:tx :slots :iex-quotes :data :valid]) [])
+        avail-w    (double (or (:avail-w layout) 1240.0))
+        avail-h    (max 340.0 (- (double (or (:avail-h layout) 640.0)) 8.0))
+        top-h      (* avail-h 0.52)
+        bot-h      (- avail-h top-h 8.0)
+        left-w     (* avail-w 0.64)
+        base-str   (:base-ccy st)
+        inst-lbl   (if (m/instrument? instrument) (m/instrument-label instrument) cur-isin)
+        inst-isin  (if (m/instrument? instrument) (m/instrument-isin instrument) cur-isin)
+        listings   (vec (or (:listings inst-d) []))]
+    [:<>
+     (view-warnings-banner warnings)
+     [:plumbline/sep-text
+      (str inst-lbl
+           "  |  Class " (name (or (:asset-class inst-d) :equity))
+           "  |  Venue " (:selected-mic st)
+           "  |  FIGI " (or (:figi inst-d) "-")
+           (when-let [sp (:spread-bps cmp)]
+             (format "  |  Cross-Venue Spread: {:.1f} bps" (double sp))))]
+     [:row
+      [:pane {:id "eu-venues-pane" :w left-w :h top-h :scroll? false}
+       [:plumbline/bold-text "EU & UK MiFID II Venues (15m delayed)"]
+       (into [:plumbline/data-table
+              {:id     "mifid-table"
+               :height (- top-h 28.0)
+               :cols   [["MIC" 58.0]
+                        ["ISIN" 122.0]
+                        ["Native" 112.0]
+                        ["Daily %" 74.0]
+                        [(str "In " base-str) 96.0]
+                        ["FX Date / Src" 135.0]
+                        ["Provenance" 0.0]]}]
+             (mapv #(mifid-venue-row base-str %) (:rows cmp)))]
+      [:pane {:id "us-iex-pane" :w 0.0 :h top-h :scroll? false}
+       [:plumbline/bold-text "US Equities (IEX 15m delayed)"]
+       (into [:plumbline/data-table
+              {:id     "iex-table"
+               :height (- top-h 28.0)
+               :cols   [["Ticker" 58.0]
+                        ["Mid" 68.0]
+                        ["Bid / Ask" 115.0]
+                        ["Daily %" 68.0]
+                        ["Sess" 0.0]]}]
+             (mapv iex-quote-row iex-qs))]]
+     [:row
+      [:pane {:id "isin-listings-pane" :w left-w :h bot-h :scroll? false}
+       [:plumbline/bold-text
+        (str "ISIN Resolver Listings (" (count listings) " venues for " inst-isin ")")]
+       (into [:plumbline/data-table
+              {:id     "listings-table"
+               :height (- bot-h 28.0)
+               :cols   [["MIC" 70.0]
+                        ["Ticker" 90.0]
+                        ["Currency" 85.0]
+                        ["Origin" 110.0]
+                        ["Composite / Share-Class FIGI" 0.0]]}]
+             (mapv #(listing-row inst-d %) listings))]
+      [:pane {:id "fx-rates-pane" :w 0.0 :h bot-h :scroll? false}
+       [:plumbline/bold-text "Central-Bank FX Rates (Base EUR)"]
+       (into [:plumbline/data-table
+              {:id     "fx-table"
+               :height (- bot-h 28.0)
+               :cols   [["Pair" 85.0]
+                        ["Rate" 85.0]
+                        ["As-Of" 100.0]
+                        ["Source" 0.0]]}]
+             (mapv fx-rate-row (sort-by #(name (:quote %)) fx-rates)))]]]))
+
+;; ---------- Tab 2: Trade & Candle Charts ----------
+
+(defn view-charts-tab
+  "Pure Hiccup + `kit.ui-facade/surface` projection for Tab 2: Trade & Candle Charts."
+  [st data layout]
+  (let [cs       (:candle-series data)
+        candles  (if cs (m/series-candles cs) [])
+        trades   (or (:trades data) [])
+        vwap-res (venue/compute-vwap trades)
+        venues   (or (:venues data) (available-venue-mics st (:instrument data)))
+        ccys     (or (:ccys data) (available-candle-currencies st cs))
+        toolbar  (surf/charts-toolbar-surface st venues ccys)
+        act-ccy  (or (some-> cs m/series-meta :selected-currency name)
+                     (some-> (first candles) :currency name)
+                     "-")
+        avail-h  (max 300.0 (- (double (or (:avail-h layout) 620.0)) 56.0))
+        price-h  (* avail-h 0.62)
+        vol-h    (* avail-h 0.34)
+        bar-w    (if (> (count candles) 1)
+                   (* 0.65 (- (:t-sec (second candles)) (:t-sec (first candles))))
+                   60.0)]
+    [:<>
+     [:plumbline/row-surface toolbar]
+     [:text-colored [0.45 0.48 0.52]
+      (str "Venue: " (:selected-mic st)
+           "  |  CCY: " act-ccy
+           (when (= :explicit (first (:currency-mode st))) " (explicit)")
+           "  |  Bars: " (count candles)
+           "  |  Prints: " (count trades)
+           (r/reither (constantly "")
+                      #(format "  |  Tape VWAP: {:.2f} {}" (double (:amount %)) (name (:currency %)))
+                      vwap-res))]
+     (when cs
+       (view-warnings-banner (m/series-warnings cs)))
+     [:plumbline/candle-plot
+      {:title         (str (:selected-inst st) " (" (:selected-mic st) " " (:interval st) " " (:range st) " " act-ccy ")")
+       :price-h       price-h
+       :vol-h         vol-h
+       :bar-w         bar-w
+       :log-x?        (boolean (:log-x? st))
+       :show-candles? (boolean (:show-candles? st))
+       :show-sma?     (boolean (:show-sma? st))
+       :show-vwap?    (boolean (:show-vwap? st))
+       :show-trades?  (boolean (:show-trades? st))
+       :has-trades?   (boolean (seq trades))}]]))
+
+;; ---------- Tab 3: Microsecond Transaction Tape ----------
+
+(defn- view-kpi-row [id items]
+  [:table {:id id :cols (count items)}
+   (into [:tr]
+         (mapv (fn [{:keys [label value]}]
+                 [:td
+                  [:text-colored [0.45 0.48 0.52] label]
+                  [:plumbline/bold-text value]])
+               items))])
+
+(defn view-tape-kpi-strip
+  "Pure `:table` projection for the Transaction Tape 7-column KPI strip."
+  [summary]
+  (let [ccy   (if-let [c (:currency summary)] (name c) "-")
+        segs  (sort (keys (:segments summary)))
+        seg-s (if (seq segs)
+                (str/join ", " (map (fn [k] (str (name k) ":" (:prints (get (:segments summary) k)))) segs))
+                "-")
+        items [{:label "Prints"    :value (str (or (:print-count summary) 0))}
+               {:label "Volume"    :value (format "{:.0f}" (double (or (:total-volume summary) 0.0)))}
+               {:label "Turnover"  :value (format "{:.0f} {}" (double (or (:total-notional summary) 0.0)) ccy)}
+               {:label "Tape VWAP" :value (if-let [v (:vwap summary)]
+                                            (format "{:.4f} {}" (double v) ccy)
+                                            "-")}
+               {:label "Range"     :value (if (and (:min-price summary) (:max-price summary))
+                                            (format "{:.2f} - {:.2f}" (double (:min-price summary)) (double (:max-price summary)))
+                                            "-")}
+               {:label "Blocks"    :value (str (or (:block-count summary) 0))}
+               {:label "Segments"  :value seg-s}]]
+    (view-kpi-row "tape-kpi-strip" items)))
+
+(defn view-tape-tab
+  "Pure Hiccup + `kit.ui-facade/surface` projection for Tab 3: Transaction Tape."
+  [st data layout]
+  (let [tp       (:tape data)
+        venues   (or (:venues data) (available-venue-mics st (:instrument data)))
+        ccys     (or (:ccys data) ["Auto"])
+        segments (or (:segments data) ["ALL"])
+        filtered (or (:filtered data) [])
+        summary  (or (:summary data) {})
+        total    (count filtered)
+        toolbar  (surf/tape-toolbar-surface st venues segments ccys
+                                            {:total       total
+                                             :block-count (:block-count summary)})
+        warns    (if tp (m/tape-warnings tp) [])
+        tbl-h    (max 240.0 (- (double (or (:avail-h layout) 620.0)) 128.0))]
+    [:<>
+     [:plumbline/row-surface toolbar]
+     (view-warnings-banner warns)
+     (view-tape-kpi-strip summary)
+     [:sep]
+     [:row
+      [:text-colored [0.45 0.48 0.52]
+       (str "Tape: " (selected-isin st) " (" (:selected-mic st) ")"
+            "  |  Segment: " (:tape-segment st)
+            "  |  Showing " total " prints (virtualized scroll)"
+            (when-let [fi (:tape-focus-idx st)]
+              (str "  |  Focus row #" fi)))]
+      (when (seq (:tape-status-msg st))
+        [:text-colored [0.16 0.56 0.30] (str "  |  " (:tape-status-msg st))])]
+     (if (zero? total)
+       [:plumbline/text-wrapped {:color [0.45 0.48 0.52]}
+        (str "No transaction prints on this day for " (selected-isin st)
+             " (" (:selected-mic st) "). Switch venue, lower Min Size, or pick another instrument.")]
+       [:plumbline/clipped-tape
+        {:filtered  filtered
+         :height    tbl-h
+         :focus-idx (:tape-focus-idx st)
+         :scroll-to (:tape-scroll-to-idx st)}])]))
+
+;; ---------- Tab 4: Backtesting & Simulation Workbench ----------
+
+(defn view-survival-kpi-strip
+  "Pure 2-row survival & edge KPI strip."
+  [kpis risk-audit]
+  (let [{:keys [row1 row2]} (sm/project-survival-kpi-rows kpis risk-audit)]
+    [:<>
+     (view-kpi-row "kpi-strip-pain" row1)
+     (view-kpi-row "kpi-strip-edge" row2)]))
+
+(defn view-risk-drawer
+  "Pure projection for the collapsible Wave 3 (O6) Risk Core drawer."
+  [st bs]
+  (let [open? (boolean (:risk-drawer-open? st))
+        sids  [:bt-risk-stop-kind :bt-risk-eval-mode :bt-risk-sizing-kind :bt-risk-eod-flat]
+        nids  [:bt-risk-stop-val :bt-risk-pct :bt-risk-max-notional
+               :bt-risk-phantom-atr :bt-risk-target-r :bt-risk-max-hold :bt-risk-atr-win]]
+    [:<>
+     [:plumbline/sep-text "Risk Core (O6)"]
+     [:plumbline/text-wrapped {:color [0.16 0.44 0.68]} (surf/risk-summary-pill st)]
+     (surf/control-by-id bs :bt-risk-open)
+     (when open?
+       [:<>
+        (facade/surface nil (controls-by-ids bs (concat sids nids)))
+        (when-let [rerr (:bt-risk-err st)]
+          [:plumbline/text-wrapped {:color [0.80 0.25 0.18]} (str "Risk error: " rerr)])])]))
+
+(defn view-exit-audit
+  "Pure projection for Backtest Lower View: Exit Audit."
+  [bt-res lower-h]
+  (let [attr  (vec (or (:exit-attribution bt-res) []))
+        audit (:risk-audit bt-res)]
+    [:<>
+     [:text-colored [0.45 0.48 0.52]
+      (format "Audit: Gap Stops={}  |  Extra Gap Loss={:.2f}  |  Ambiguous H/L={}  |  Worst R={}  |  -50% Gap Hit={:.1f}%  |  DoF={}"
+              (long (or (:gap-through-stops audit) 0))
+              (double (or (:extra-gap-loss audit) 0.0))
+              (long (or (:ambiguous-hl-bars audit) 0))
+              (fmt-r-cell (:worst-r audit))
+              (double (or (:gap-50-equity-hit-pct audit) 0.0))
+              (long (or (:dof audit) 0)))]
+     (if (empty? attr)
+       [:plumbline/text-wrapped {:color [0.45 0.48 0.52]}
+        "No closed trades yet to attribute by exit reason."]
+       (into [:plumbline/data-table
+              {:id     "exit-audit-table"
+               :height (max 140.0 (- lower-h 28.0))
+               :cols   [["Exit Reason" 120.0]
+                        ["Trades" 65.0]
+                        ["% All" 70.0]
+                        ["Avg R" 80.0]
+                        ["Total R" 85.0]
+                        ["Gap Drag R" 0.0]]}]
+             (mapv (fn [{:keys [reason trades pct-all avg-r total-r gap-drag-r]}]
+                     [:tr
+                      (name (or reason :signal))
+                      (str (long trades))
+                      (format "{:.1f}%" (double pct-all))
+                      (fmt-r-cell avg-r)
+                      (fmt-r-cell total-r)
+                      (format "{:+.2f}R" (double (or gap-drag-r 0.0)))])
+                   attr)))]))
+
+(defn view-trade-log
+  "Pure projection for Backtest Lower View: Trade Log (clipped table)."
+  [st bs bt-res lower-h]
+  (let [all-tr     (vec (or (:trades bt-res) []))
+        sells      (vec (filter #(some? (:pnl %)) all-tr))
+        closed-idx (into {} (map-indexed (fn [ci tr] [(:t-sec tr) ci]) sells))
+        shown      (filter-bt-trades all-tr (:bt-trade-filter st))]
+    [:<>
+     [:row
+      (surf/control-by-id bs :bt-trade-filter)
+      [:text-colored [0.45 0.48 0.52]
+       (str "  Showing " (count shown) " / " (count all-tr) " fills ("
+            (get-in bt-res [:kpis :trade-count]) " positions)")]]
+     [:plumbline/clipped-trade-log
+      {:shown      shown
+       :closed-idx closed-idx
+       :height     (max 140.0 (- lower-h 30.0))}]]))
+
+(defn view-stop-ablation
+  "Pure projection for Backtest Lower View: Stop Ablation."
+  [abl-res lower-h]
+  (cond
+    (nil? abl-res)
+    [:text "Waiting for candle series..."]
+
+    (r/err? abl-res)
+    [:plumbline/text-wrapped {:color [0.80 0.25 0.18]}
+     (str "Stop Ablation unavailable: " (get-in abl-res [1 :msg]))]
+
+    :else
+    (let [{:keys [stop-spec rows verdict]} (second abl-res)]
+      [:<>
+       [:text-colored [0.16 0.44 0.68]
+        (str "Stop Ablation (identical 1R=" (pr-str stop-spec) ")  |  " verdict)]
+       (into [:plumbline/data-table
+              {:id     "stop-ablation-table"
+               :height (max 130.0 (- lower-h 28.0))
+               :cols   [["Variant" 135.0]
+                        ["Return" 74.0]
+                        ["Max DD" 74.0]
+                        ["MAR" 60.0]
+                        ["Total R" 74.0]
+                        ["Avg R" 70.0]
+                        ["UW%" 56.0]
+                        ["Gap Stops" 0.0]]}]
+             (mapv (fn [{:keys [label total-return-pct max-drawdown-pct mar total-r avg-r
+                                pct-bars-underwater gap-through-stops]}]
+                     [:tr
+                      label
+                      (format "{:+.2f}%" (double (or total-return-pct 0.0)))
+                      (format "-{:.2f}%" (double (or max-drawdown-pct 0.0)))
+                      (if (number? mar) (format "{:.2f}" (double mar)) "N/A")
+                      (fmt-r-cell total-r)
+                      (fmt-r-cell avg-r)
+                      (format "{:.0f}%" (double (or pct-bars-underwater 0.0)))
+                      (str (long (or gap-through-stops 0)))])
+                   rows))])))
+
+(defn view-excursion-sweep
+  "Pure projection for Backtest Lower View: Excursion & Sweep (O7)."
+  [st bs bt-res o7 lower-h]
+  (if-not o7
+    [:text "Waiting for candle series..."]
+    (let [exc-sum (:excursion-summary bt-res)
+          esv     (or (:bt-excursion-subview st) "MAE Scatter")
+          k-val   (double (:bt-mae-sweep-k st))
+          ver     (:bt-verified-stop st)
+          n-val   (long (or (:excursion-valid-n exc-sum) 0))
+          p50     (:winner-mae-p50 exc-sum)
+          p90     (:winner-mae-p90 exc-sum)
+          life-r  (:lifetime-mfe-mae-ratio exc-sum)
+          med-eff (:median-exit-eff exc-sum)
+          port-dd (double (or (get-in bt-res [:kpis :max-drawdown-pct]) 0.0))
+          plot-h  (max 130.0 (- lower-h (if ver 66.0 48.0)))
+          n-badge (cond
+                    (:critical-n? exc-sum)
+                    [:badge [0.82 0.20 0.18] (str "CRIT N=" n-val " (<15)")]
+                    (:low-n-warning? exc-sum)
+                    [:badge [0.85 0.56 0.10] (str "LOW N=" n-val " (<30)")]
+                    :else
+                    [:badge [0.16 0.56 0.32] (str "N=" n-val " OK")])]
+      [:<>
+       [:row
+        (surf/control-by-id bs :bt-excursion-subview)
+        (surf/control-by-id bs :bt-mae-sweep-k)
+        (surf/control-by-id bs :bt-verify-stop)
+        n-badge]
+       [:text-colored [0.30 0.42 0.56]
+        (str "Heat Budget: Win MAE p50=" (fmt-opt-2f p50)
+             " p90=" (fmt-opt-2f p90) " ATR vs Port MaxDD=-" (format "{:.1f}%" port-dd)
+             " | Lifetime MFE/MAE=" (fmt-opt-2f life-r)
+             " | Med ExitEff=" (if med-eff (format "{:.0f}%" (* 100.0 (double med-eff))) "N/A")
+             (when-let [pl (get-in o7 [:mae-sweep :plateau-lo])]
+               (format " | Plateau=[{:.2f},{:.2f}]" (double pl) (double (get-in o7 [:mae-sweep :plateau-hi])))))]
+       (when ver
+         [:text-colored [0.14 0.56 0.30]
+          (str "Verified " (pr-str (:stop-spec ver)) ": "
+               "Proj=" (fmt-opt-2f (get-in ver [:projected :expectancy-atr])) " ATR"
+               " vs Real=" (fmt-opt-2f (get-in ver [:verified :expectancy-atr])) " ATR"
+               " (Delta=" (fmt-opt-2f (:delta-expectancy-atr ver))
+               " | GapDrag=" (format "{:+.2f}R" (double (or (:gap-drag-r ver) 0.0)))
+               " | ReEntryΔ=" (long (or (:reentry-trade-delta ver) 0)) ")")])
+       [:plumbline/excursion-plot
+        {:subview       esv
+         :height        plot-h
+         :k-val         k-val
+         :p90           p90
+         :active-stop-k (active-stop-atr-val st)}]])))
+
+(defn view-trade-replay
+  "Pure projection for Backtest Lower View: Trade Replay (O7)."
+  [st bs o7 lower-h]
+  (if-not o7
+    [:text "Waiting for candle series..."]
+    (let [{:keys [count idx trade]} (resolve-selected-replay-trade st o7)
+          k-val   (double (:bt-mae-sweep-k st))
+          plot-h  (max 130.0 (- lower-h 54.0))]
+      [:<>
+       [:row
+        (surf/control-by-id bs :bt-leak-filter)
+        (surf/control-by-id bs :bt-replay-prev)
+        (surf/control-by-id bs :bt-replay-next)
+        (surf/control-by-id bs :bt-replay-pad)
+        (surf/control-by-id bs :bt-replay-show-k)
+        (assoc (surf/control-by-id bs :bt-verify-stop) :width 86.0)]
+       (if-not trade
+         [:text-colored [0.55 0.55 0.58] (str "No trades match Leak Reel filter: " (:bt-leak-filter st))]
+         (let [atr-exc (:atr-excursion trade)
+               en-t    (double (or (:entry-t-sec trade) 0.0))
+               ex-t    (double (or (:t-sec trade) en-t))
+               mae-t   (double (or (:mae-t-sec trade) en-t))
+               mfe-t   (double (or (:mfe-t-sec trade) en-t))
+               t-num   (inc (long (or (:trade-idx trade) idx)))]
+           [:<>
+            [:text-colored [0.28 0.40 0.52]
+             (str "[" (inc idx) "/" count "] Trade #" t-num
+                  " | Entry " (format "{:.2f}" (double (or (:entry-px trade) (:entry-price trade) 0.0)))
+                  " -> Exit " (format "{:.2f}" (double (or (:exec-exit-px trade) (:price trade) 0.0)))
+                  " (" (name (or (:exit-reason trade) :signal)) ")"
+                  " | MAE " (fmt-opt-2f (:mae-atr atr-exc))
+                  " / MFE " (fmt-opt-2f (:mfe-atr atr-exc)) " ATR"
+                  " | Order " (name (or (:excursion-order trade) :same-bar-ambig))
+                  (when (:round-tripper? trade) " [ROUND-TRIP]")
+                  (when (:stopped-then-ran? trade) " [STOPPED->RAN]"))]
+            [:plumbline/replay-plot
+             {:title   (str "Trade Replay #" t-num " (Auto-Fit Window)")
+              :height  plot-h
+              :k-val   k-val
+              :show-k? (boolean (:bt-replay-show-k? st))
+              :en-t    en-t
+              :ex-t    ex-t
+              :mae-t   mae-t
+              :mfe-t   mfe-t}]]))])))
+
+;; ---------- Wave 5 (O8) Validation Sub-Views (Flat HashMap Dispatch) ----------
+
+(def ^:private o8-toolbar-extras
+  {"Walk-Forward" (fn [bs] (controls-by-ids bs [:bt-wfa-is :bt-wfa-oos :bt-wfa-anchored :bt-run-wfa]))
+   "Monte Carlo"  (fn [bs] (controls-by-ids bs [:bt-mc-trials :bt-mc-seed :bt-mc-max-dd :bt-run-mc]))
+   "Plateau Grid" (fn [bs] (controls-by-ids bs [:bt-run-plateau]))})
+
+(defn- view-o8-wfa [st _reg plot-h tbl-h _lower-h]
+  (let [wv (valv/wfa-view (:bt-wfa-result st))]
+    [:<>
+     [:text-colored [0.16 0.44 0.68] (:summary wv)]
+     (when-not (:empty? wv)
+       [:<>
+        (view-warnings-banner (:warnings wv))
+        [:plumbline/validation-plot
+         {:subview     "Walk-Forward"
+          :title       (:title wv)
+          :height      plot-h
+          :base-ccy    (:base-ccy st)
+          :fold-vlines (:fold-vlines wv)}]
+        (into [:plumbline/data-table
+               {:id     "o8-wfa-table"
+                :height tbl-h
+                :cols   [["Fold" 44.0]
+                         ["Chosen Params" 185.0]
+                         ["IS Ret" 74.0]
+                         ["OOS Ret" 74.0]
+                         ["IS/OOS Tr" 78.0]
+                         ["OOS MaxDD" 0.0]]}]
+              (mapv (fn [{:keys [fold params is-ret oos-ret trades oos-dd]}]
+                      [:tr (str fold) params is-ret oos-ret trades oos-dd])
+                    (:rows wv)))])]))
+
+(defn- view-o8-mc [st _reg _plot-h _tbl-h lower-h]
+  (let [mv (valv/mc-view (:bt-mc-result st))]
+    [:<>
+     [:text-colored [0.16 0.44 0.68] (:summary mv)]
+     (when-not (:empty? mv)
+       [:<>
+        (view-warnings-banner (:warnings mv))
+        [:plumbline/validation-plot
+         {:subview  "Monte Carlo"
+          :title    (:title mv)
+          :height   (max 135.0 (- lower-h 62.0))
+          :dd-p50   (:dd-p50 mv)
+          :dd-p95   (:dd-p95 mv)
+          :dd-p99   (:dd-p99 mv)
+          :dd-limit (:dd-limit mv)}]])]))
+
+(defn- view-o8-plateau [st _reg plot-h tbl-h _lower-h]
+  (let [pv (valv/plateau-view (:bt-plateau-result st))]
+    [:<>
+     [:text-colored [0.16 0.44 0.68] (:summary pv)]
+     (when-not (:empty? pv)
+       [:<>
+        (view-warnings-banner (:warnings pv))
+        [:plumbline/validation-plot
+         {:subview      "Plateau Grid"
+          :title        (:title pv)
+          :height       plot-h
+          :median-vline (:median-vline pv)}]
+        (into [:plumbline/data-table
+               {:id     "o8-plateau-table"
+                :height tbl-h
+                :cols   [["Params (* Rec, ^ Peak)" 200.0]
+                         ["Score" 74.0]
+                         ["Nbr Mean" 78.0]
+                         ["Stability" 72.0]
+                         ["Class" 0.0]]}]
+              (mapv (fn [{:keys [params score nbr-mean stability class]}]
+                      [:tr params score nbr-mean stability class])
+                    (:rows pv)))])]))
+
+(defn- view-o8-regimes [_st reg plot-h tbl-h lower-h]
+  (let [rv     (valv/regimes-stress-view reg)
+        has-r? (boolean (seq (:rolling-xs rv)))
+        rows   (into (mapv (fn [{:keys [case ret note]}]
+                             [:tr case ret note])
+                           (:stress-rows rv))
+                     (mapv (fn [{:keys [period bars return max-dd]}]
+                             [:tr (str "Period " period " (" bars " bars)") return (str "MaxDD " max-dd)])
+                           (:period-rows rv)))]
+    [:<>
+     [:text-colored [0.16 0.44 0.68] (:summary rv)]
+     (when has-r?
+       [:plumbline/validation-plot
+        {:subview "Regimes & Stress"
+         :title   (:title rv)
+         :height  plot-h}])
+     (into [:plumbline/data-table
+            {:id     "o8-stress-table"
+             :height (if has-r? tbl-h (max 120.0 (- lower-h 62.0)))
+             :cols   [["Outlier / Period Slice" 170.0]
+                      ["Return" 90.0]
+                      ["Notes / MaxDD" 0.0]]}]
+           rows)]))
+
+(def ^:private o8-body-builders
+  {"Walk-Forward" view-o8-wfa
+   "Monte Carlo"  view-o8-mc
+   "Plateau Grid" view-o8-plateau})
+
+(defn view-validation
+  "Pure projection for Backtest Lower View: Validation (O8)."
+  [st bs has-candles? reg lower-h]
+  (if-not has-candles?
+    [:text "Waiting for candle series..."]
+    (let [sub    (or (:bt-o8-subview st) "Walk-Forward")
+          plot-h (max 110.0 (* 0.50 (max 180.0 (- lower-h 62.0))))
+          tbl-h  (max 90.0 (- lower-h plot-h 66.0))
+          extras ((get o8-toolbar-extras sub (constantly [])) bs)
+          body-f (get o8-body-builders sub view-o8-regimes)]
+      [:<>
+       (into [:row (surf/control-by-id bs :bt-o8-subview)] extras)
+       (when-let [err (:bt-o8-err st)]
+         [:plumbline/text-wrapped {:color [0.80 0.25 0.18]} (str "Validation error: " err)])
+       (body-f st reg plot-h tbl-h lower-h)])))
+
+;; ---------- Wave 6 (O9) Column Cruncher View ----------
+
+(defn view-column-cruncher
+  "Pure projection for Backtest Lower View: Column Cruncher (O9)."
+  [st all-r lower-h]
+  (let [col-kw (parse-o9-col-kw (:o9-crunch-col st))
+        col-r  (get-in all-r [:by-col col-kw])
+        bv     (fviews/cruncher-buckets-view col-r)
+        r-rows (fviews/cruncher-rank-view all-r)
+        prev-r (:o9-filter-preview st)
+        ver-r  (:o9-verified-filter st)
+        csurf  (surf/cruncher-toolbar-surface st {:ok?             (:ok? bv)
+                                                  :has-filter?     (some? prev-r)
+                                                  :disabled-reason (:disabled-reason bv)})
+        warns  (-> (or (:warnings col-r) [])
+                   (r/merge-warnings (or (:warnings prev-r) []))
+                   (r/merge-warnings (or (:warnings ver-r) [])))
+        pv     (fviews/filter-preview-view prev-r ver-r)
+        plot-h (max 110.0 (* 0.36 lower-h))
+        tbl-h  (max 90.0  (* 0.28 lower-h))]
+    [:<>
+     [:plumbline/row-surface csurf]
+     (view-warnings-banner (vec (take 4 warns)))
+     (when-let [err-msg (:o9-err st)]
+       [:plumbline/text-wrapped {:color [0.80 0.25 0.18]} (str "Cruncher error: " err-msg)])
+     [:text-colored [0.16 0.44 0.68]
+      (str "Column Cruncher (" (str col-kw) "): Valid=" (:valid-count bv)
+           " / Missing=" (:missing-count bv)
+           " (Closed=" (:closed-count bv) ")"
+           " | Score=" (:score-str bv)
+           " | Spearman=" (:spearman-str bv)
+           " | Welch t=" (:welch-t-str bv))]
+     (when pv
+       [:<>
+        [:plumbline/text-wrapped {:color [0.14 0.52 0.28]} (:summary-line pv)]
+        [:plumbline/text-wrapped {:color [0.16 0.44 0.68]} (:rule-line pv)]
+        (when (:cliff-line pv)
+          [:plumbline/text-wrapped {:color [0.68 0.42 0.10]} (:cliff-line pv)])
+        (when (:verified-line pv)
+          [:<>
+           [:plumbline/text-wrapped {:color [0.14 0.56 0.30]} (:verified-line pv)]
+           [:plumbline/text-wrapped {:color [0.16 0.44 0.68]} (:verified-rule pv)]])])
+     (if-not (:ok? bv)
+       [:plumbline/text-wrapped {:color [0.72 0.44 0.08]}
+        (or (:disabled-reason bv) "Insufficient buckets.")]
+       [:<>
+        [:plumbline/cruncher-plot
+         {:title  (str "Bucket Expectancy (" (str col-kw) ")")
+          :height plot-h}]
+        (into [:plumbline/data-table
+               {:id     "o9-bucket-table"
+                :height tbl-h
+                :cols   [["Bucket" 96.0]
+                         ["Range" 140.0]
+                         ["Trades" 54.0]
+                         ["Win %" 62.0]
+                         ["Avg R" 74.0]
+                         ["Total PnL" 84.0]
+                         ["Ex-Top-1" 0.0]]}]
+              (mapv (fn [{:keys [label range-str count win-rate-str avg-r-str total-pnl-str ex-top-1-str]}]
+                      [:tr label range-str (str count) win-rate-str avg-r-str total-pnl-str ex-top-1-str])
+                    (:rows bv)))])
+     [:plumbline/sep-text "Ranked Entry-Feature Columns"]
+     (into [:plumbline/data-table
+            {:id     "o9-ranked-table"
+             :height (max 96.0 (* 0.32 lower-h))
+             :cols   [["Column" 128.0]
+                      ["Score" 58.0]
+                      ["Spearman" 72.0]
+                      ["Welch t" 68.0]
+                      ["Split" 54.0]
+                      ["Valid/Miss" 76.0]
+                      ["Status" 0.0]]}]
+           (mapv (fn [{:keys [col-str score-str spearman-str welch-t-str split-str valid-miss-str status-str]}]
+                   [:tr col-str score-str spearman-str welch-t-str split-str valid-miss-str status-str])
+                 r-rows))]))
+
+;; ---------- Backtest Lower View Dispatch (Flat HashMap) ----------
+
+(def ^:private lower-view-builders
+  {"Exit Audit"           (fn [_st _bs bt-res _data lower-h] (view-exit-audit bt-res lower-h))
+   "Trade Log"            (fn [st bs bt-res _data lower-h] (view-trade-log st bs bt-res lower-h))
+   "Stop Ablation"        (fn [_st _bs _bt-res data lower-h] (view-stop-ablation (:ablation data) lower-h))
+   "Excursion & Sweep"    (fn [st bs bt-res data lower-h] (view-excursion-sweep st bs bt-res (:o7 data) lower-h))
+   "Trade Replay"         (fn [st bs _bt-res data lower-h] (view-trade-replay st bs (:o7 data) lower-h))
+   "Validation (O8)"      (fn [st bs _bt-res data lower-h]
+                            (view-validation st bs (some? (:candle-series data)) (:regimes data) lower-h))
+   "Column Cruncher (O9)" (fn [st _bs _bt-res data lower-h] (view-column-cruncher st (:o9-all data) lower-h))})
+
+(defn- default-lower-view [_st _bs _bt-res _data lower-h]
+  [:plumbline/drawdown-plot {:height lower-h}])
+
+(defn view-backtest-tab
+  "Pure Hiccup + `kit.ui-facade` projection for Tab 4: Backtesting & Simulation Workbench."
+  [st data layout]
+  (let [bt-res     (:bt-result st)
+        bs         (surf/backtest-controls-surface st)
+        avail-h    (max 300.0 (- (double (or (:avail-h layout) 640.0)) 8.0))
+        left-w     278.0
+        orb?       (= "orb" (:strategy st))
+        param-ids  (if orb?
+                     [:bt-or-minutes :bt-min-gap-pct :bt-min-rvol :bt-fee-bps :bt-slippage-bps :bt-capital]
+                     [:bt-fast-win :bt-slow-win :bt-z-band :bt-fee-bps :bt-slippage-bps :bt-capital])
+        local?     (= :local (:data-source st))
+        local-ids  (if local? [:bt-local-path :bt-load-csv :bt-use-live] [:bt-local-path :bt-load-csv])
+        warns      (vec (or (:warnings data) []))
+        lower-h    (max 160.0 (double (or (:lower-h layout)
+                                          (- avail-h 320.0
+                                             (if (:show-pipeline? st) 140.0 0.0)
+                                             (* 24.0 (count warns))))))
+        lv         (or (:bt-lower-view st) "Drawdown")
+        lower-fn   (get lower-view-builders lv default-lower-view)]
+    [:row
+     [:pane {:id "bt-controls" :w left-w :h avail-h :border? true :scroll? true}
+      [:plumbline/sep-text "Data & Execution"]
+      (facade/surface nil (controls-by-ids bs [:bt-range :bt-strategy :bt-fill-timing]))
+      [:plumbline/sep-text "Parameters"]
+      (facade/surface nil (controls-by-ids bs (concat param-ids [:bt-fx-hedged :bt-show-pipeline])))
+      (view-risk-drawer st bs)
+      [:plumbline/sep-text "Local Data (CSV/JSONL)"]
+      (when local?
+        [:badge [0.16 0.56 0.32] "LOCAL CSV/JSONL"])
+      (facade/surface nil (controls-by-ids bs local-ids))
+      (when-let [errs (:local-file-errors st)]
+        (into [:<>]
+              (mapv (fn [line-msg]
+                      [:plumbline/text-wrapped {:color [0.80 0.25 0.18]} line-msg])
+                    errs)))
+      [:plumbline/sep-text "Artifacts (.edn)"]
+      (surf/control-by-id bs :bt-save-edn)
+      (when (seq (:status-msg st))
+        [:plumbline/text-wrapped {:color [0.20 0.56 0.30]} (:status-msg st)])]
+     [:pane {:id "bt-workspace" :w 0.0 :h avail-h :border? false :scroll? true}
+      (if-not bt-res
+        [:text "Waiting for candle data..."]
+        [:<>
+         (view-warnings-banner warns)
+         (view-survival-kpi-strip (:kpis bt-res) (:risk-audit bt-res))
+         [:sep]
+         (when (:show-pipeline? st)
+           [:pane {:id "pipeline-pane" :w 0.0 :h 135.0 :border? true :scroll? false}
+            [:plumbline/pipeline-graph
+             {:selected-mic (:selected-mic st)
+              :interval     (:interval st)
+              :range        (:range st)
+              :base-ccy     (:base-ccy st)
+              :fx-hedged?   (boolean (:fx-hedged? st))
+              :strategy     (:strategy st)
+              :fill-timing  (:fill-timing st)
+              :fee-bps      (:fee-bps st)
+              :trade-count  (or (get-in bt-res [:kpis :trade-count]) 0)}]])
+         [:plumbline/equity-plot {:base-ccy (:base-ccy st) :height 185.0}]
+         (surf/control-by-id bs :bt-lower-view)
+         (lower-fn st bs bt-res data lower-h)])]]))
+
+;; ---------- Top-Level Active Tab & Full Frame Composition ----------
+
+(def ^:private tab-view-builders
+  {:explorer view-explorer-tab
+   :charts   view-charts-tab
+   :tape     view-tape-tab
+   :backtest view-backtest-tab})
+
+(defn view-active-tab
+  "Dispatches the active Studio tab via a flat HashMap (zero `case`)."
+  [st data layout]
+  ((get tab-view-builders (:active-tab st) view-explorer-tab) st data layout))
+
+(defn view-studio-frame
+  "Full pure Studio frame tree (header + active tab) for rendering and catamorphism tests."
+  [st data layout]
+  [:<>
+   (view-studio-header st)
+   (view-active-tab st data layout)])
+
+;; ---------- Fullscreen Animated Chart Screensaver ----------
+
+(defn view-screensaver
+  "Pure Hiccup + `kit.ui-facade/surface` projection for fullscreen screensaver HUD + plots."
+  [st frame layout]
+  (when frame
+    (let [chg     (double (:change-pct frame))
+          avail-h (max 300.0 (- (double (or (:avail-h layout) 700.0)) 48.0))
+          price-h (* avail-h 0.68)
+          vol-h   (* avail-h 0.28)]
+      [:<>
+       [:row
+        [:plumbline/bold-text (str (:label frame) "  |  " (:mic frame) "  |  " (:currency frame))]
+        [:text-colored (if (>= chg 0.0) [0.14 0.62 0.34] [0.82 0.24 0.24])
+         (format "  {:.2f} {} ({:+.2f}%)"
+                 (double (:last-close frame)) (:currency frame) chg)]
+        [:text-colored [0.50 0.54 0.58]
+         (str "   Slide " (inc (:slide-idx frame)) "/" (:slide-count frame)
+              "   |   Move mouse or press any key to exit")]
+        (surf/screensaver-hud-surface st)]
+       [:sep]
+       [:plumbline/screensaver-plots
+        {:label     (:label frame)
+         :mic       (:mic frame)
+         :currency  (:currency frame)
+         :bar-width (:bar-width frame)
+         :price-h   price-h
+         :vol-h     vol-h}]])))
