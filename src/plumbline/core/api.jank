@@ -1,5 +1,6 @@
 (ns plumbline.core.api
   (:require [clojure.string :as str]
+            [plumbline.core.domain-tables :as dt]
             [plumbline.core.model :as m]
             [plumbline.core.result :as r]))
 
@@ -13,25 +14,9 @@
 ;; All JSON objects arrive from json_bridge with string keys (lossless for
 ;; date keys like "2026-12-15", ISINs, and dotted tickers like "BRK.B").
 
-(def endpoints
-  {:mifid  {:base-url "https://mifid.plumbline.com/api/1.0"
-            :auth     :bearer-or-query}
-   :iex    {:base-url "https://iex.plumbline.com/api/1.0"
-            :auth     :query-only}
-   :fx     {:base-url "https://fx.plumbline.com/api/1.0"
-            :auth     :query-only}
-   :mapper {:base-url "https://mapper.plumbline.com/api/1.0"
-            :auth     :bearer-or-query}})
-
-;; Single canonical range-preset table shared by api, cli, and studio (O1)
-(def range-preset-order ["1d" "5d" "30d" "90d" "all"])
-
-(def range-presets
-  {"1d"  {:range "1d"}
-   "5d"  {:range "5d"}
-   "30d" {:range "30d"}
-   "90d" {:range "90d"}
-   "all" {:from "2025-09-01"}})
+(def endpoints          (:endpoints dt/tables))
+(def range-preset-order (:range-preset-order dt/tables))
+(def range-presets      (:range-presets dt/tables))
 
 (defn resolve-range-preset
   "Maps a preset string/keyword (\"1d\"..\"90d\", \"all\") or explicit {:from ... :to ...}

@@ -1,0 +1,7 @@
+(ns plumbline.core.scenario-fixtures
+  "Loads static acceptance scenario fixtures once from DEFLATE-compressed
+   `/zip/plumbline/scenario-fixtures.edn` (or `resources/plumbline/scenario-fixtures.edn`)."
+  (:require [kit.resource :as kres]))
+
+(def fixtures
+  (kres/read-edn! "plumbline/scenario-fixtures.edn"))

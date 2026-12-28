@@ -1,0 +1,89 @@
+;; Deterministic static candle & wire fixtures for Plumbline acceptance scenarios
+;; (DEFLATE-compressed into APE /zip/, replacing compiled C++ map literals).
+{:podcast
+ {:mae-mfe-literal
+  [{:t-sec 1797900000.0 :o 10.0 :h 10.2 :l  9.8 :c 10.0 :v 10000.0 :currency :USD :mic :IEX}
+   {:t-sec 1797900300.0 :o 10.0 :h 10.1 :l  9.0 :c  9.5 :v 12000.0 :currency :USD :mic :IEX}
+   {:t-sec 1797900600.0 :o  9.6 :h 12.0 :l  9.5 :c 10.8 :v 18000.0 :currency :USD :mic :IEX}
+   {:t-sec 1797900900.0 :o 10.9 :h 11.3 :l 10.7 :c 11.0 :v 15000.0 :currency :USD :mic :IEX}
+   {:t-sec 1797901200.0 :o 11.0 :h 11.2 :l 10.9 :c 11.1 :v 14000.0 :currency :USD :mic :IEX}]
+
+  :next-open-gap
+  [{:t-sec 1797900000.0 :o 100.0 :h 101.0 :l  99.5 :c 100.5 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1797986400.0 :o 104.0 :h 105.0 :l 103.5 :c 104.5 :v 12000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798072800.0 :o 104.6 :h 106.0 :l 104.0 :c 105.5 :v 11000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798159200.0 :o 105.6 :h 107.0 :l 105.0 :c 106.5 :v 13000.0 :currency :EUR :mic :XETR}]
+
+  :intraday-stop-shakeout
+  [{:t-sec 1797900000.0 :o 100.0 :h 100.5 :l  99.5 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1797986400.0 :o 100.0 :h 101.0 :l  99.0 :c 100.5 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798072800.0 :o  99.5 :h 100.0 :l  92.0 :c  99.0 :v 25000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798159200.0 :o  99.5 :h 103.0 :l  99.0 :c 102.5 :v 15000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798245600.0 :o 102.5 :h 105.5 :l 102.0 :c 105.0 :v 14000.0 :currency :EUR :mic :XETR}]
+
+  :overnight-gap-down-ohlc
+  [[100.0 101.0  99.5 100.5]
+   [100.6 102.0 100.2 101.5]
+   [101.6 103.2 101.2 102.8]
+   [102.9 104.5 102.5 104.0]
+   [104.1 105.8 103.8 105.2]
+   [105.3 106.5 104.8 106.0]
+   [ 93.28  94.50  91.80  92.50]
+   [ 92.60  93.80  91.50  93.10]
+   [ 93.20  94.40  92.80  94.00]
+   [ 94.10  95.20  93.50  94.80]
+   [ 94.90  96.00  94.20  95.50]
+   [ 95.60  96.80  95.00  96.20]]
+
+  :outlier-spike
+  [{:t-sec 1797900000.0 :o 100.0 :h 100.5 :l  99.5 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1797986400.0 :o 100.0 :h 100.4 :l  99.6 :c 100.1 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798072800.0 :o 100.2 :h 141.0 :l 100.0 :c 140.0 :v 90000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798159200.0 :o 140.0 :h 140.5 :l 139.0 :c 139.5 :v 20000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798245600.0 :o 139.5 :h 140.0 :l 138.8 :c 139.0 :v 18000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798332000.0 :o 139.0 :h 139.6 :l 138.5 :c 139.2 :v 16000.0 :currency :EUR :mic :XETR}]}
+
+ :wave3
+ {:eod-breach
+  [{:t-sec 1797900000.0 :o 100.0 :h 101.0 :l 99.0 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1797986400.0 :o 100.0 :h 101.0 :l 99.0 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798072800.0 :o  99.0 :h 100.0 :l 93.5 :c  94.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798159200.0 :o  92.5 :h  94.0 :l 92.0 :c  93.0 :v 10000.0 :currency :EUR :mic :XETR}]
+
+  :trailing-atr
+  [{:t-sec 1797900000.0 :o 100.0 :h 101.0 :l  99.0 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1797986400.0 :o 100.0 :h 101.0 :l  99.0 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798072800.0 :o 101.0 :h 102.0 :l 100.0 :c 102.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798159200.0 :o 102.5 :h 104.0 :l 102.0 :c 104.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798245600.0 :o 104.5 :h 106.0 :l 104.0 :c 106.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798332000.0 :o 106.5 :h 108.0 :l 106.0 :c 108.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1798418400.0 :o 107.5 :h 108.0 :l 102.0 :c 103.0 :v 10000.0 :currency :EUR :mic :XETR}]
+
+  :summer-xetr
+  [{:t-sec 1784106000.0 :o 100.0 :h 101.0 :l  99.5 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1784109600.0 :o 100.0 :h 101.0 :l  99.5 :c 100.5 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1784129100.0 :o 101.0 :h 102.0 :l 100.5 :c 101.5 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1784129400.0 :o 101.5 :h 102.0 :l 101.0 :c 101.8 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1784133000.0 :o 101.8 :h 102.0 :l 101.0 :c 101.5 :v 10000.0 :currency :EUR :mic :XETR}]
+
+  :winter-xetr
+  [{:t-sec 1768467600.0 :o 100.0 :h 101.0 :l  99.5 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1768471200.0 :o 100.0 :h 101.0 :l  99.5 :c 100.5 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1768491000.0 :o 101.0 :h 102.0 :l 100.5 :c 101.5 :v 10000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1768494600.0 :o 101.5 :h 102.5 :l 101.0 :c 102.2 :v 10000.0 :currency :EUR :mic :XETR}]}
+
+ :wave6
+ {:reentry-and-gap-stop
+  [{:t-sec 1736841600.0 :o 102.0 :h 102.8 :l 101.5 :c 102.4 :v 1000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736841900.0 :o 102.4 :h 103.0 :l 101.8 :c 102.5 :v 1000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736842200.0 :o 102.5 :h 102.9 :l 101.9 :c 102.6 :v 1000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736842500.0 :o 102.7 :h 103.5 :l 102.6 :c 103.4 :v 1500.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736842800.0 :o 103.5 :h 103.6 :l 101.0 :c 101.2 :v 1500.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736843100.0 :o 101.5 :h 104.0 :l 101.5 :c 103.8 :v 1500.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736871900.0 :o 103.8 :h 104.2 :l 103.5 :c 104.0 :v 1500.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736928000.0 :o 104.5 :h 105.0 :l 104.0 :c 104.6 :v 1000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736928300.0 :o 104.6 :h 104.9 :l 104.1 :c 104.7 :v 1000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736928600.0 :o 104.7 :h 104.9 :l 104.2 :c 104.8 :v 1000.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736928900.0 :o 104.8 :h 105.6 :l 104.7 :c 105.4 :v 1500.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736929200.0 :o 103.5 :h 104.2 :l 103.2 :c 103.8 :v 1500.0 :currency :EUR :mic :XETR}
+   {:t-sec 1736929500.0 :o 103.8 :h 104.0 :l 103.5 :c 103.7 :v 1000.0 :currency :EUR :mic :XETR}]}}

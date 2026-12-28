@@ -2,6 +2,7 @@
   (:include "cmath")
   (:require [clojure.string :as str]
             [plumbline.core.backtest :as bt]
+            [plumbline.core.domain-tables :as dt]
             [plumbline.core.features :as feat]
             [plumbline.core.model :as m]
             [plumbline.core.result :as r]
@@ -465,11 +466,8 @@
 
 ;; ---------- Wave 4 (O7): Unit-Tagged Boundary Validation & Post-Hoc Analyzers ----------
 
-(def default-mae-sweep-grid
-  [[:atr 0.25] [:atr 0.5] [:atr 0.75] [:atr 1.0] [:atr 1.25]
-   [:atr 1.5] [:atr 2.0] [:atr 2.5] [:atr 3.0] [:atr 4.0]])
-
-(def default-e-ratio-horizons [1 3 5 10 20])
+(def default-mae-sweep-grid (:default-mae-sweep-grid dt/tables))
+(def default-e-ratio-horizons (:default-e-ratio-horizons dt/tables))
 
 (defn validate-atr-stop-spec
   "Validates a unit-tagged ATR stop specification `[:atr k]` with finite `k > 0`."

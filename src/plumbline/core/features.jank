@@ -2,6 +2,7 @@
   (:include "cmath")
   (:require [clojure.string :as str]
             [plumbline.core.backtest :as bt]
+            [plumbline.core.domain-tables :as dt]
             [plumbline.core.model :as m]
             [plumbline.core.result :as r]))
 
@@ -15,20 +16,7 @@
 
 (def starter-feature-columns
   "The 14 canonical causal entry features captured at decision bar t-1."
-  [{:key :rvol            :label "RVOL"          :unit :ratio :fmt "{:.2f}x"}
-   {:key :gap-pct         :label "Gap %"         :unit :frac  :fmt "{:+.2f}%"}
-   {:key :or-range-pct    :label "OR Range %"    :unit :frac  :fmt "{:.2f}%"}
-   {:key :vwap-dist-bps   :label "VWAP Dist bps" :unit :bps   :fmt "{:+.1f}"}
-   {:key :minute-of-day   :label "Minute of Day" :unit :min   :fmt "{:.0f}m"}
-   {:key :session-minute  :label "Session Min"   :unit :min   :fmt "{:.0f}m"}
-   {:key :atr-pct         :label "ATR %"         :unit :pct   :fmt "{:.2f}%"}
-   {:key :bar-range-atr   :label "Bar Range/ATR" :unit :atr   :fmt "{:.2f}x"}
-   {:key :day-range-pos   :label "Day Range Pos" :unit :unit  :fmt "{:.2f}"}
-   {:key :trend-slope-atr :label "Trend Slope"   :unit :atr   :fmt "{:+.2f}"}
-   {:key :gap-atr         :label "Gap / ATR"     :unit :atr   :fmt "{:+.2f}"}
-   {:key :or-dist-atr     :label "OR Dist / ATR" :unit :atr   :fmt "{:+.2f}"}
-   {:key :cum-rvol        :label "Cum RVOL"      :unit :ratio :fmt "{:.2f}x"}
-   {:key :atr-14          :label "ATR (14)"      :unit :px    :fmt "{:.3f}"}])
+  (:starter-feature-columns dt/tables))
 
 (def starter-feature-key-set
   (set (map :key starter-feature-columns)))

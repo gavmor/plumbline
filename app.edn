@@ -1,5 +1,5 @@
 {:app/name "plumbline"
- :kit/version "0.4.7"
+ :kit/version "0.4.8"
  :binaries
  [{:name "plumbline-cli"
    :kind :console
@@ -9,4 +9,5 @@
    :kind :gui
    :entry plumbline.studio
    :capabilities #{:ui/core :ui/plots :ui/nodes :net/http :data/json}}]
- :source-paths ["src"]}
+ :source-paths ["src"]
+ :resource-paths ["resources"]}

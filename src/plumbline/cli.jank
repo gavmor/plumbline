@@ -3,6 +3,7 @@
   (:include "cstdlib")
   (:require [clojure.string :as str]
             [plumbline.core.api :as api]
+            [plumbline.core.domain-tables :as dt]
             [plumbline.core.experiment :as exp]
             [plumbline.core.export :as export]
             [plumbline.core.feature-views :as fviews]
@@ -33,32 +34,7 @@
 ;; SPARCERO_API_TOKEN is unset; switches seamlessly to live :net/http when set.
 
 (defn- usage []
-  (println "Plumbline CLI")
-  (println "Usage:")
-  (println "  plumbline-cli scenarios [--filter <substr>] [--gaps]")
-  (println "  plumbline-cli resolve <isin|ticker|name> [--mic XETR] [--format table|edn]")
-  (println "  plumbline-cli prices [--pairs XETR:DE0007164600,... | --isins DE0001102580,...]")
-  (println "                      [--base EUR] [--format table|edn]")
-  (println "  plumbline-cli sync [--watchlist watchlist.edn] [--cache-dir data/cache]")
-  (println "  plumbline-cli export <candles|prices|trades|transactions|fx|fx-history>")
-  (println "                      [--isin ...] [--mic ...] [--ticker ...] [--date YYYY-MM-DD]")
-  (println "                      [--interval 5m] [--range 1d|5d|30d|90d|all] [--currency EUR]")
-  (println "                      [--base EUR] [--pair EUR/GBP | --from EUR --to USD,GBP]")
-  (println "                      [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--format csv|jsonl] [--out <path>]")
-  (println "  plumbline-cli backtest [--spec hypotheses/file.edn | --strategy sma|ema|vwap|buy-and-hold|orb]")
-  (println "                        [--fast 6 --slow 18] [--or-minutes 15] [--min-gap-pct 1.0] [--min-rvol 1.5]")
-  (println "                        [--range 1d|5d|30d|90d|all] [--currency EUR] [--fill-timing next-open|same-close]")
-  (println "                        [--stop-pct N | --stop-atr N | --trailing-atr N | --stop-or low|mid]")
-  (println "                        [--stop-eval intraday|eod] [--target-r N] [--risk-pct N] [--phantom-atr N]")
-  (println "                        [--max-notional-pct N] [--max-hold-bars N] [--eod-flat XETR|XLON|1000] [--atr-win 14]")
-  (println "                        [--ablate-stops | --n-bar-ladder 1,2,3,5,10]")
-  (println "                        [--mae-sweep 0.5,1,1.5,2,3] [--verify-stop-k 1.5]")
-  (println "                        [--e-ratio-horizons 1,3,5,10,20] [--fragility-audit]")
-  (println "                        [--wfa-is N --wfa-oos N] [--wfa-anchored] [--plateau]")
-  (println "                        [--mc-trials N] [--mc-seed N] [--mc-max-dd PCT] [--regimes] [--outlier-stress]")
-  (println "                        [--crunch] [--crunch-col rvol] [--crunch-buckets 4] [--prune-worst] [--verify-filter]")
-  (println "                        [--csv <path> | --jsonl <path> | --snapshot <path> | --data <path>]")
-  (println "                        [--ccy EUR|USD|GBP] [--out results/out.edn] [--edn] [--include-curves]"))
+  (println (:cli-usage dt/tables)))
 
 ;; ---------- Shared Monoidal Warning Printer ----------
 
