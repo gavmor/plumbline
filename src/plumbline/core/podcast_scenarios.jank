@@ -21,6 +21,7 @@
             [plumbline.core.model :as m]
             [plumbline.core.result :as r]
             [plumbline.core.sample-data :as sample]
+            [plumbline.core.scenario-fixtures :as sfx]
             [plumbline.core.transport-sm :as sm]))
 
 ;; ---------- Reconstructed Deterministic Fixtures ----------
@@ -31,11 +32,7 @@
   "Reconstructed fixture for Michael Nauss's literal E103 (04:33-06:04) example:
    enter at 10.0, dip to 9.0 (MAE -1.0), run to 12.0 (MFE +2.0), exit at 11.0."
   []
-  [{:t-sec 1797900000.0 :o 10.0 :h 10.2 :l  9.8 :c 10.0 :v 10000.0 :currency :USD :mic :IEX}
-   {:t-sec 1797900300.0 :o 10.0 :h 10.1 :l  9.0 :c  9.5 :v 12000.0 :currency :USD :mic :IEX}
-   {:t-sec 1797900600.0 :o  9.6 :h 12.0 :l  9.5 :c 10.8 :v 18000.0 :currency :USD :mic :IEX}
-   {:t-sec 1797900900.0 :o 10.9 :h 11.3 :l 10.7 :c 11.0 :v 15000.0 :currency :USD :mic :IEX}
-   {:t-sec 1797901200.0 :o 11.0 :h 11.2 :l 10.9 :c 11.1 :v 14000.0 :currency :USD :mic :IEX}])
+  (get-in sfx/fixtures [:podcast :mae-mfe-literal]))
 
 (defn- two-day-intraday-candles
   "Reconstructed 2-day intraday series (4 bars on day 1, 4 bars on day 2)
@@ -58,42 +55,23 @@
   "Reconstructed 4-bar series where bar 0 closes at 100.5 and bar 1 opens at 104.0
    so same-bar close look-ahead (100.5) is unambiguously distinct from next-bar open (104.0)."
   []
-  [{:t-sec 1797900000.0 :o 100.0 :h 101.0 :l  99.5 :c 100.5 :v 10000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1797986400.0 :o 104.0 :h 105.0 :l 103.5 :c 104.5 :v 12000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1798072800.0 :o 104.6 :h 106.0 :l 104.0 :c 105.5 :v 11000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1798159200.0 :o 105.6 :h 107.0 :l 105.0 :c 106.5 :v 13000.0 :currency :EUR :mic :XETR}])
+  (get-in sfx/fixtures [:podcast :next-open-gap]))
 
 (defn- intraday-stop-shakeout-candles
   "Reconstructed 5-bar series: entry at 100.0, bar 2 breaches -8% intraday (l=92.0)
    before closing at 99.0, then recovers to 105.0 (Alvarez Ep. 037 intraday vs EOD stop)."
   []
-  [{:t-sec 1797900000.0 :o 100.0 :h 100.5 :l  99.5 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1797986400.0 :o 100.0 :h 101.0 :l  99.0 :c 100.5 :v 10000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1798072800.0 :o  99.5 :h 100.0 :l  92.0 :c  99.0 :v 25000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1798159200.0 :o  99.5 :h 103.0 :l  99.0 :c 102.5 :v 15000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1798245600.0 :o 102.5 :h 105.5 :l 102.0 :c 105.0 :v 14000.0 :currency :EUR :mic :XETR}])
+  (get-in sfx/fixtures [:podcast :intraday-stop-shakeout]))
 
 (defn- overnight-gap-down-candles
   "Reconstructed 12-day daily series: steady climb (bars 0..5) followed by an abrupt
    -12% overnight gap-down open (93.28 vs prior close 106.0) on bar 6 (Alvarez Ep. 003/130)."
   []
-  (let [prices [[100.0 101.0  99.5 100.5]
-                [100.6 102.0 100.2 101.5]
-                [101.6 103.2 101.2 102.8]
-                [102.9 104.5 102.5 104.0]
-                [104.1 105.8 103.8 105.2]
-                [105.3 106.5 104.8 106.0]
-                [ 93.28  94.50  91.80  92.50]
-                [ 92.60  93.80  91.50  93.10]
-                [ 93.20  94.40  92.80  94.00]
-                [ 94.10  95.20  93.50  94.80]
-                [ 94.90  96.00  94.20  95.50]
-                [ 95.60  96.80  95.00  96.20]]]
-    (vec (map-indexed
-          (fn [i [o h l c]]
-            {:t-sec (+ 1797000000.0 (* 86400.0 (double i)))
-             :o o :h h :l l :c c :v 250000.0 :currency :EUR :mic :XETR})
-          prices))))
+  (vec (map-indexed
+        (fn [i [o h l c]]
+          {:t-sec (+ 1797000000.0 (* 86400.0 (double i)))
+           :o o :h h :l l :c c :v 250000.0 :currency :EUR :mic :XETR})
+        (get-in sfx/fixtures [:podcast :overnight-gap-down-ohlc]))))
 
 (defn- falling-bear-candles
   "Reconstructed 6-bar downtrend (100 -> 90) to test short-side unavailability."
@@ -108,12 +86,7 @@
 (defn- outlier-spike-candles
   "Reconstructed 6-bar series where a single +40% outlier jump drives the return."
   []
-  [{:t-sec 1797900000.0 :o 100.0 :h 100.5 :l  99.5 :c 100.0 :v 10000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1797986400.0 :o 100.0 :h 100.4 :l  99.6 :c 100.1 :v 10000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1798072800.0 :o 100.2 :h 141.0 :l 100.0 :c 140.0 :v 90000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1798159200.0 :o 140.0 :h 140.5 :l 139.0 :c 139.5 :v 20000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1798245600.0 :o 139.5 :h 140.0 :l 138.8 :c 139.0 :v 18000.0 :currency :EUR :mic :XETR}
-   {:t-sec 1798332000.0 :o 139.0 :h 139.6 :l 138.5 :c 139.2 :v 16000.0 :currency :EUR :mic :XETR}])
+  (get-in sfx/fixtures [:podcast :outlier-spike]))
 
 (defn- rising-usd-candles
   "Reconstructed 10-bar rising USD series for FX-hedged vs spot attribution."

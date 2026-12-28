@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@v0.4.7
+    uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@v0.4.8
     with:
       artifact-name: plumbline-apes
       test-command: |
@@ -120,10 +120,11 @@ jobs:
              :kind :gui
              :entry plumbline.studio
              :capabilities #{:ui/core :ui/plots :ui/nodes :ui/test-driver :net/http :data/json}}]
-           :source-paths ["src"]}
+           :source-paths ["src"]
+           :resource-paths ["resources"]}
           EOF
           trap 'git -C "$GITHUB_WORKSPACE/app" checkout -- app.edn' EXIT
-          mise exec -- lein cosmo build "$GITHUB_WORKSPACE/app"
+          KIT_ARCH=x86_64 mise exec -- lein cosmo build "$GITHUB_WORKSPACE/app"
       - name: Run Studio GOOS acceptance tests (null backend)
         working-directory: app
         env:

@@ -1,13 +1,14 @@
 (ns plumbline.core.export
   (:require [clojure.string :as str]
+            [plumbline.core.domain-tables :as dt]
             [plumbline.core.model :as m]
             [plumbline.core.result :as r]
             [plumbline.core.schema :as schema]))
 
 ;; Pure data-driven O3 export namespace (zero C++ FFI, zero JVM interop).
 ;; Collapses the 4x2 entity-by-format matrix into declarative `export-schemas`
-;; (projecting :candles directly from `plumbline.core.schema/candle-fields`)
-;; paired with an open `(defmulti serialize ...)` formatter (:csv | :jsonl).
+;; (projecting :candles directly from `plumbline.core.schema/candle-fields` and
+;; loading column lists from `resources/plumbline/domain-tables.edn`).
 
 ;; ---------- Pure RFC-4180 CSV & Compact JSONL Helpers ----------
 
@@ -56,14 +57,15 @@
 
 ;; ---------- Declarative Entity Schemas ----------
 
+(def ^:private export-cols (:export-columns dt/tables))
+
 (def export-schemas
   {:candles
    {:columns (mapv :col schema/candle-fields)
     :row-fn  (partial schema/project-encode schema/candle-fields)}
 
    :prices
-   {:columns [:symbol :isin :mic :price :currency :raw_currency
-              :converted_price :converted_currency :t_sec :iso_utc]
+   {:columns (:prices export-cols)
     :row-fn  (fn [q]
                (let [p    (:price q)
                      conv (:converted q)
@@ -82,7 +84,7 @@
                   :iso_utc            (m/epoch-sec->iso-utc (:t-sec q))}))}
 
    :trades
-   {:columns [:t_sec :iso_utc :side :qty :price :fx :pnl]
+   {:columns (:trades export-cols)
     :row-fn  (fn [t]
                (let [p (:price t)]
                  {:t_sec   (:t-sec t)
@@ -94,8 +96,7 @@
                   :pnl     (:pnl t)}))}
 
    :transactions
-   {:columns [:t_sec :iso_utc_us :price :currency :raw_currency :size :notional
-              :operating_mic :segment_mic :isin :trade_id :sid]
+   {:columns (:transactions export-cols)
     :row-fn  (fn [t]
                (let [p   (:price t)
                      amt (if (map? p) (double (:amount p)) (double p))
@@ -115,7 +116,7 @@
                   :sid           (:sid t)}))}
 
    :fx
-   {:columns [:base :quote :rate :as_of_date :source :via]
+   {:columns (:fx export-cols)
     :row-fn  (fn [fx]
                {:base       (:base fx)
                 :quote      (:quote fx)
@@ -125,7 +126,7 @@
                 :via        (:via fx)})}
 
    :fx-history
-   {:columns [:base :quote :rate :as_of_date :source :via]
+   {:columns (:fx-history export-cols)
     :row-fn  (fn [fx]
                {:base       (:base fx)
                 :quote      (:quote fx)

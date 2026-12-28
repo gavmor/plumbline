@@ -1,6 +1,7 @@
 (ns plumbline.core.model
   (:require [clojure.string :as str]
             [kit.time :as kt]
+            [plumbline.core.domain-tables :as dt]
             [plumbline.core.result :as r]))
 
 ;; Canonical EDN domain shapes + smart constructors (Anti-Corruption boundary).
@@ -14,10 +15,7 @@
 ;; unrepresentable downstream.
 
 (def valid-currencies
-  #{:AED :AUD :BGN :BND :BRL :BWP :CAD :CHF :CLP :CNY :CZK :DKK :DZD :EUR :GBP
-    :HKD :HUF :IDR :ILS :INR :ISK :JPY :KRW :KWD :LKR :MUR :MXN :MYR :NOK :NZD
-    :OMR :PEN :PHP :PLN :QAR :RON :SAR :SEK :SGD :THB :TRY :TTD :TWD :USD :UYU
-    :VES :ZAR})
+  (:valid-currencies dt/tables))
 
 ;; Delegated to kit.time (cljn-cosmo v0.4.4)
 (def finite-num?          kt/finite-num?)
@@ -86,20 +84,17 @@
         s1   (nth-sunday-epoch year 11 1 6)]
     (and (>= t s0) (< t s1))))
 
+(def ^:private dst-rule-fns
+  {:eu-uk eu-uk-dst?
+   :us    us-dst?})
+
 (def exchange-session-schedules
-  "Data-directed table of supported exchange regular session schedules (local minutes & UTC offsets).
-   EU CET/CEST: 09:00-17:30 (+60/+120); UK GMT/BST: 08:00-16:30 (+0/+60); US EST/EDT: 09:30-16:00 (-300/-240)."
-  {:XLON {:dst-fn eu-uk-dst? :open-local 480 :close-local 990  :summer-offset 60   :winter-offset 0}
-   :XETR {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
-   :XPAR {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
-   :XAMS {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
-   :XMIL {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
-   :XMAD {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
-   :XSWX {:dst-fn eu-uk-dst? :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
-   :IEX  {:dst-fn us-dst?    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}
-   :IEXG {:dst-fn us-dst?    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}
-   :XNAS {:dst-fn us-dst?    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}
-   :XNYS {:dst-fn us-dst?    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}})
+  "Data-directed table of supported exchange regular session schedules loaded from domain-tables.edn."
+  (into {}
+        (map (fn [[mic spec]]
+               [mic (assoc (dissoc spec :dst-rule)
+                           :dst-fn (get dst-rule-fns (:dst-rule spec)))]))
+        (:exchange-session-schedules dt/tables)))
 
 (def exchange-close-schedules
   "Backward-compatible close schedule table derived from `exchange-session-schedules`."

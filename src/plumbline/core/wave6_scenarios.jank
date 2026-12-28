@@ -10,7 +10,8 @@
             [plumbline.core.feature-views :as fviews]
             [plumbline.core.features :as feat]
             [plumbline.core.model :as m]
-            [plumbline.core.result :as r]))
+            [plumbline.core.result :as r]
+            [plumbline.core.scenario-fixtures :as sfx]))
 
 (defn- approx= [a b eps]
   (and (m/finite-num? a) (m/finite-num? b)
@@ -90,37 +91,9 @@
             :currency :EUR :mic :XETR}))))
 
 (defn- build-reentry-and-gap-stop-series
-  "2-session XETR 5m series testing:
-   - Day 1: breakout fills at 103.5 (> or-low 101.5), stops out at 101.5, then breaks out AGAIN same day
-     (blocked by :max-entries-per-day 1); final bar breaks out again (cancelled overnight by :eod-flat).
-   - Day 2: breakout signal at bar 4 followed by adverse gap-open below :or-low on bar 5 (-> :skipped-invalid-stop)."
+  "2-session XETR 5m series loaded from scenario-fixtures.edn."
   []
-  (let [d1 1736841600.0 ;; 08:00Z = 09:00 CET
-        d2 1736928000.0
-        day1
-        [;; OR 09:00..09:10 CET -> high 103.0, low 101.5
-         {:t-sec (+ d1 0.0)    :o 102.0 :h 102.8 :l 101.5 :c 102.4 :v 1000.0 :currency :EUR :mic :XETR}
-         {:t-sec (+ d1 300.0)  :o 102.4 :h 103.0 :l 101.8 :c 102.5 :v 1000.0 :currency :EUR :mic :XETR}
-         {:t-sec (+ d1 600.0)  :o 102.5 :h 102.9 :l 101.9 :c 102.6 :v 1000.0 :currency :EUR :mic :XETR}
-         ;; Bar 3 (09:15 CET): frozen OR -> breaks above 103.0 -> queues :buy
-         {:t-sec (+ d1 900.0)  :o 102.7 :h 103.5 :l 102.6 :c 103.4 :v 1500.0 :currency :EUR :mic :XETR}
-         ;; Bar 4 (09:20 CET): fills at 103.5, immediately plunges to low 101.0 -> stopped at 101.5
-         {:t-sec (+ d1 1200.0) :o 103.5 :h 103.6 :l 101.0 :c 101.2 :v 1500.0 :currency :EUR :mic :XETR}
-         ;; Bar 5 (09:25 CET): rallies back above 103.0 -> MUST be blocked by max-entries-per-day=1
-         {:t-sec (+ d1 1500.0) :o 101.5 :h 104.0 :l 101.5 :c 103.8 :v 1500.0 :currency :EUR :mic :XETR}
-         ;; Bar 6 (16:25Z = 17:25 CET, near close): stays above 103.0 -> still blocked
-         {:t-sec (+ d1 30300.0) :o 103.8 :h 104.2 :l 103.5 :c 104.0 :v 1500.0 :currency :EUR :mic :XETR}]
-        day2
-        [;; OR 09:00..09:10 CET -> high 105.0, low 104.0
-         {:t-sec (+ d2 0.0)    :o 104.5 :h 105.0 :l 104.0 :c 104.6 :v 1000.0 :currency :EUR :mic :XETR}
-         {:t-sec (+ d2 300.0)  :o 104.6 :h 104.9 :l 104.1 :c 104.7 :v 1000.0 :currency :EUR :mic :XETR}
-         {:t-sec (+ d2 600.0)  :o 104.7 :h 104.9 :l 104.2 :c 104.8 :v 1000.0 :currency :EUR :mic :XETR}
-         ;; Bar 10 (09:15 CET): breaks above 105.0 -> queues :buy
-         {:t-sec (+ d2 900.0)  :o 104.8 :h 105.6 :l 104.7 :c 105.4 :v 1500.0 :currency :EUR :mic :XETR}
-         ;; Bar 11 (09:20 CET): adverse gap open at 103.5 <= or-low (104.0) -> MUST skip with :skipped-invalid-stop
-         {:t-sec (+ d2 1200.0) :o 103.5 :h 104.2 :l 103.2 :c 103.8 :v 1500.0 :currency :EUR :mic :XETR}
-         {:t-sec (+ d2 1500.0) :o 103.8 :h 104.0 :l 103.5 :c 103.7 :v 1000.0 :currency :EUR :mic :XETR}]]
-    (into day1 day2)))
+  (get-in sfx/fixtures [:wave6 :reentry-and-gap-stop]))
 
 (defn- build-ranked-cruncher-trades
   "40 closed trades where:

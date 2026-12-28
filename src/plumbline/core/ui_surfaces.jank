@@ -4,24 +4,22 @@
    through `kit.ui-facade` smart constructors and verified by host-jank
    observation-law tests."
   (:require [clojure.string :as str]
+            [kit.resource :as kres]
             [kit.ui-facade :as facade]
             [plumbline.core.api :as api]
             [plumbline.core.features :as feat]
             [plumbline.core.model :as m]
             [plumbline.core.transport-sm :as sm]))
 
-(def preset-instruments
-  ["DE0007164600 (SAP)"
-   "NL0010273215 (ASML)"
-   "FR0000120271 (TTE)"
-   "GB0009895292 (AZN)"
-   "US0378331005 (AAPL)"])
+(def ^:private ui-cfg (kres/read-edn! "plumbline/ui-config.edn"))
 
-(def ccy-options ["EUR" "USD" "GBP" "CHF" "SEK"])
-(def interval-options ["1m" "5m" "15m" "30m" "1h" "1d"])
-(def range-options (vec api/range-preset-order))
-(def strategy-options ["sma-crossover" "ema-crossover" "vwap-reversion" "buy-and-hold" "orb" "expr"])
-(def fill-timing-options ["Next Open" "Same Close (Legacy)"])
+(def initial-studio-state-defaults (:initial-studio-state ui-cfg))
+(def preset-instruments            (:preset-instruments ui-cfg))
+(def ccy-options                   (:ccy-options ui-cfg))
+(def interval-options              (:interval-options ui-cfg))
+(def range-options                 (vec api/range-preset-order))
+(def strategy-options              (:strategy-options ui-cfg))
+(def fill-timing-options           (:fill-timing-options ui-cfg))
 
 (defn fill-timing->label [ft]
   (if (= :same-close ft) "Same Close (Legacy)" "Next Open"))
@@ -183,19 +181,17 @@
 
 ;; ---------- Wave 3 (O6) Risk Core Projections (Zero FFI, 1:1 EDN Parity) ----------
 
-(def stop-kind-options       ["None" "Fixed %" "ATR" "Trailing ATR" "OR Low" "OR Mid"])
-(def stop-eval-options       ["Intraday H/L" "EOD Close"])
-(def sizing-kind-options     ["Fixed %" "Risk % (1R)"])
-(def eod-flat-options        ["None" "XETR" "XLON" "XPAR" "XAMS" "XMIL" "XMAD" "XSWX" "IEX"])
-(def bt-lower-view-options
-  ["Drawdown" "Exit Audit" "Trade Log" "Stop Ablation" "Excursion & Sweep"
-   "Trade Replay" "Validation (O8)" "Column Cruncher (O9)"])
-(def bt-trade-filter-options ["All" "Gaps" "Worst R"])
-(def bt-excursion-subview-options ["MAE Scatter" "MFE Giveback" "Stop Sweep" "E-Ratio"])
-(def bt-leak-reel-options ["All" "Worst MAE" "Round-Trippers" "Stopped-Then-Ran" "Ambiguous"])
-(def bt-o8-subview-options ["Walk-Forward" "Monte Carlo" "Plateau Grid" "Regimes & Stress"])
-(def bt-crunch-col-options (mapv (comp str :key) feat/starter-feature-columns))
-(def bt-crunch-buckets-options ["2" "3" "4" "5"])
+(def stop-kind-options            (:stop-kind-options ui-cfg))
+(def stop-eval-options            (:stop-eval-options ui-cfg))
+(def sizing-kind-options          (:sizing-kind-options ui-cfg))
+(def eod-flat-options             (:eod-flat-options ui-cfg))
+(def bt-lower-view-options        (:bt-lower-view-options ui-cfg))
+(def bt-trade-filter-options      (:bt-trade-filter-options ui-cfg))
+(def bt-excursion-subview-options (:bt-excursion-subview-options ui-cfg))
+(def bt-leak-reel-options         (:bt-leak-reel-options ui-cfg))
+(def bt-o8-subview-options        (:bt-o8-subview-options ui-cfg))
+(def bt-crunch-col-options        (mapv (comp str :key) feat/starter-feature-columns))
+(def bt-crunch-buckets-options    (:bt-crunch-buckets-options ui-cfg))
 
 (defn label->leak-reel-key [lbl]
   (case lbl

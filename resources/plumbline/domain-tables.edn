@@ -1,0 +1,120 @@
+;; Declarative Plumbline domain tables (DEFLATE-compressed into APE /zip/).
+;; Single source of truth for currencies, exchange schedules, API endpoints,
+;; range presets, O9 feature metadata, export schemas, and screensaver defaults.
+{:valid-currencies
+ #{:AED :AUD :BGN :BND :BRL :BWP :CAD :CHF :CLP :CNY :CZK :DKK :DZD :EUR :GBP
+   :HKD :HUF :IDR :ILS :INR :ISK :JPY :KRW :KWD :LKR :MUR :MXN :MYR :NOK :NZD
+   :OMR :PEN :PHP :PLN :QAR :RON :SAR :SEK :SGD :THB :TRY :TTD :TWD :USD :UYU
+   :VES :ZAR}
+
+ ;; EU CET/CEST: 09:00-17:30 (+60/+120); UK GMT/BST: 08:00-16:30 (+0/+60); US EST/EDT: 09:30-16:00 (-300/-240).
+ :exchange-session-schedules
+ {:XLON {:dst-rule :eu-uk :open-local 480 :close-local 990  :summer-offset 60   :winter-offset 0}
+  :XETR {:dst-rule :eu-uk :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+  :XPAR {:dst-rule :eu-uk :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+  :XAMS {:dst-rule :eu-uk :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+  :XMIL {:dst-rule :eu-uk :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+  :XMAD {:dst-rule :eu-uk :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+  :XSWX {:dst-rule :eu-uk :open-local 540 :close-local 1050 :summer-offset 120  :winter-offset 60}
+  :IEX  {:dst-rule :us    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}
+  :IEXG {:dst-rule :us    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}
+  :XNAS {:dst-rule :us    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}
+  :XNYS {:dst-rule :us    :open-local 570 :close-local 960  :summer-offset -240 :winter-offset -300}}
+
+ :endpoints
+ {:mifid  {:base-url "https://mifid.plumbline.com/api/1.0"
+           :auth     :bearer-or-query}
+  :iex    {:base-url "https://iex.plumbline.com/api/1.0"
+           :auth     :query-only}
+  :fx     {:base-url "https://fx.plumbline.com/api/1.0"
+           :auth     :query-only}
+  :mapper {:base-url "https://mapper.plumbline.com/api/1.0"
+           :auth     :bearer-or-query}}
+
+ :range-preset-order ["1d" "5d" "30d" "90d" "all"]
+
+ :range-presets
+ {"1d"  {:range "1d"}
+  "5d"  {:range "5d"}
+  "30d" {:range "30d"}
+  "90d" {:range "90d"}
+  "all" {:from "2025-09-01"}}
+
+ :starter-feature-columns
+ [{:key :rvol            :label "RVOL"          :unit :ratio :fmt "{:.2f}x"}
+  {:key :gap-pct         :label "Gap %"         :unit :frac  :fmt "{:+.2f}%"}
+  {:key :or-range-pct    :label "OR Range %"    :unit :frac  :fmt "{:.2f}%"}
+  {:key :vwap-dist-bps   :label "VWAP Dist bps" :unit :bps   :fmt "{:+.1f}"}
+  {:key :minute-of-day   :label "Minute of Day" :unit :min   :fmt "{:.0f}m"}
+  {:key :session-minute  :label "Session Min"   :unit :min   :fmt "{:.0f}m"}
+  {:key :atr-pct         :label "ATR %"         :unit :pct   :fmt "{:.2f}%"}
+  {:key :bar-range-atr   :label "Bar Range/ATR" :unit :atr   :fmt "{:.2f}x"}
+  {:key :day-range-pos   :label "Day Range Pos" :unit :unit  :fmt "{:.2f}"}
+  {:key :trend-slope-atr :label "Trend Slope"   :unit :atr   :fmt "{:+.2f}"}
+  {:key :gap-atr         :label "Gap / ATR"     :unit :atr   :fmt "{:+.2f}"}
+  {:key :or-dist-atr     :label "OR Dist / ATR" :unit :atr   :fmt "{:+.2f}"}
+  {:key :cum-rvol        :label "Cum RVOL"      :unit :ratio :fmt "{:.2f}x"}
+  {:key :atr-14          :label "ATR (14)"      :unit :px    :fmt "{:.3f}"}]
+
+ :export-columns
+ {:prices       [:symbol :isin :mic :price :currency :raw_currency
+                 :converted_price :converted_currency :t_sec :iso_utc]
+  :trades       [:t_sec :iso_utc :side :qty :price :fx :pnl]
+  :transactions [:t_sec :iso_utc_us :price :currency :raw_currency :size :notional
+                 :operating_mic :segment_mic :isin :trade_id :sid]
+  :fx           [:base :quote :rate :as_of_date :source :via]
+  :fx-history   [:base :quote :rate :as_of_date :source :via]}
+
+ :default-mae-sweep-grid
+ [[:atr 0.25] [:atr 0.5] [:atr 0.75] [:atr 1.0] [:atr 1.25]
+  [:atr 1.5] [:atr 2.0] [:atr 2.5] [:atr 3.0] [:atr 4.0]]
+
+ :default-e-ratio-horizons [1 3 5 10 20]
+
+ :screensaver
+ {:default-cycle-sec     12.0
+  :default-window-bars   36
+  :default-arm-delay-sec 0.35
+  :preset-slide-specs
+  [{:label "DE0007164600 (SAP)"  :isin "DE0007164600" :mic "XETR"}
+   {:label "NL0010273215 (ASML)" :isin "NL0010273215" :mic "XAMS"}
+   {:label "FR0000120271 (TTE)"  :isin "FR0000120271" :mic "XPAR"}
+   {:label "GB0009895292 (AZN)"  :isin "GB0009895292" :mic "XLON"}
+   {:label "US0378331005 (AAPL)" :isin "US0378331005" :mic "XETR"}]
+  :initial-state
+  {:active?          false
+   :started-at       0.0
+   :prior-fullscreen false
+   :activity-seq     0
+   :armed?           false
+   :arm-delay-sec    0.35
+   :cycle-sec        12.0
+   :window-bars      36}}
+
+ :cli-usage
+ "Plumbline CLI
+Usage:
+  plumbline-cli scenarios [--filter <substr>] [--gaps]
+  plumbline-cli resolve <isin|ticker|name> [--mic XETR] [--format table|edn]
+  plumbline-cli prices [--pairs XETR:DE0007164600,... | --isins DE0001102580,...]
+                      [--base EUR] [--format table|edn]
+  plumbline-cli sync [--watchlist watchlist.edn] [--cache-dir data/cache]
+  plumbline-cli export <candles|prices|trades|transactions|fx|fx-history>
+                      [--isin ...] [--mic ...] [--ticker ...] [--date YYYY-MM-DD]
+                      [--interval 5m] [--range 1d|5d|30d|90d|all] [--currency EUR]
+                      [--base EUR] [--pair EUR/GBP | --from EUR --to USD,GBP]
+                      [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--format csv|jsonl] [--out <path>]
+  plumbline-cli backtest [--spec hypotheses/file.edn | --strategy sma|ema|vwap|buy-and-hold|orb]
+                        [--fast 6 --slow 18] [--or-minutes 15] [--min-gap-pct 1.0] [--min-rvol 1.5]
+                        [--range 1d|5d|30d|90d|all] [--currency EUR] [--fill-timing next-open|same-close]
+                        [--stop-pct N | --stop-atr N | --trailing-atr N | --stop-or low|mid]
+                        [--stop-eval intraday|eod] [--target-r N] [--risk-pct N] [--phantom-atr N]
+                        [--max-notional-pct N] [--max-hold-bars N] [--eod-flat XETR|XLON|1000] [--atr-win 14]
+                        [--ablate-stops | --n-bar-ladder 1,2,3,5,10]
+                        [--mae-sweep 0.5,1,1.5,2,3] [--verify-stop-k 1.5]
+                        [--e-ratio-horizons 1,3,5,10,20] [--fragility-audit]
+                        [--wfa-is N --wfa-oos N] [--wfa-anchored] [--plateau]
+                        [--mc-trials N] [--mc-seed N] [--mc-max-dd PCT] [--regimes] [--outlier-stress]
+                        [--crunch] [--crunch-col rvol] [--crunch-buckets 4] [--prune-worst] [--verify-filter]
+                        [--csv <path> | --jsonl <path> | --snapshot <path> | --data <path>]
+                        [--ccy EUR|USD|GBP] [--out results/out.edn] [--edn] [--include-curves]"}

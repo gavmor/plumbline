@@ -14,54 +14,17 @@
   (:require [plumbline.core.backtest :as bt]
             [plumbline.core.experiment :as exp]
             [plumbline.core.model :as m]
-            [plumbline.core.result :as r]))
+            [plumbline.core.result :as r]
+            [plumbline.core.scenario-fixtures :as sfx]))
 
 (defn- mk-bar [t o h l c & [mic ccy]]
   {:t-sec (double t) :o (double o) :h (double h) :l (double l) :c (double c)
    :v 10000.0 :currency (or ccy :EUR) :mic (or mic :XETR)})
 
-(defn- eod-breach-candles
-  "Bar 0 buys -> Bar 1 fills at o=100.0 (5% stop=95.0).
-   Bar 2 closes at 94.0 (<=95.0). Bar 3 opens at 92.5."
-  []
-  [(mk-bar 1797900000 100.0 101.0 99.0 100.0)
-   (mk-bar 1797986400 100.0 101.0 99.0 100.0)
-   (mk-bar 1798072800  99.0 100.0 93.5  94.0)
-   (mk-bar 1798159200  92.5  94.0 92.0  93.0)])
-
-(defn- trailing-atr-candles
-  "Bar 0 TR=2.0 -> Bar 1 fills at o=100.0 (initial 2xATR stop=96.0).
-   Bars 2..4 climb steadily with TR=2.0 (ATR stays 2.0) to c=108.0 -> stop ratchets to 104.0 (>100.0).
-   Bar 5 dips to l=102.0 -> triggers ratcheted stop at 104.0 with positive PnL."
-  []
-  [(mk-bar 1797900000 100.0 101.0  99.0 100.0)
-   (mk-bar 1797986400 100.0 101.0  99.0 100.0)
-   (mk-bar 1798072800 101.0 102.0 100.0 102.0)
-   (mk-bar 1798159200 102.5 104.0 102.0 104.0)
-   (mk-bar 1798245600 104.5 106.0 104.0 106.0)
-   (mk-bar 1798332000 106.5 108.0 106.0 108.0)
-   (mk-bar 1798418400 107.5 108.0 102.0 103.0)])
-
-(defn- summer-xetr-candles
-  "2026-07-15 (CEST = UTC+2): XETR closes at 15:30 UTC (minute 930).
-   2026-07-15 00:00 UTC = 1784073600."
-  []
-  (let [d0 1784073600]
-    [(mk-bar (+ d0 (* 540 60)) 100.0 101.0 99.5 100.0)  ;; 09:00 UTC (signal)
-     (mk-bar (+ d0 (* 600 60)) 100.0 101.0 99.5 100.5)  ;; 10:00 UTC (open fill)
-     (mk-bar (+ d0 (* 925 60)) 101.0 102.0 100.5 101.5) ;; 15:25 UTC (before 15:30 close)
-     (mk-bar (+ d0 (* 930 60)) 101.5 102.0 101.0 101.8) ;; 15:30 UTC (XETR CEST close -> :eod-flat)
-     (mk-bar (+ d0 (* 990 60)) 101.8 102.0 101.0 101.5)]))
-
-(defn- winter-xetr-candles
-  "2026-01-15 (CET = UTC+1): XETR closes at 16:30 UTC (minute 990, NOT 930).
-   2026-01-15 00:00 UTC = 1768435200."
-  []
-  (let [d0 1768435200]
-    [(mk-bar (+ d0 (* 540 60)) 100.0 101.0 99.5 100.0)  ;; 09:00 UTC (signal)
-     (mk-bar (+ d0 (* 600 60)) 100.0 101.0 99.5 100.5)  ;; 10:00 UTC (open fill)
-     (mk-bar (+ d0 (* 930 60)) 101.0 102.0 100.5 101.5) ;; 15:30 UTC (still open in winter!)
-     (mk-bar (+ d0 (* 990 60)) 101.5 102.5 101.0 102.2)])) ;; 16:30 UTC (XETR CET close -> :eod-flat)
+(defn- eod-breach-candles []   (get-in sfx/fixtures [:wave3 :eod-breach]))
+(defn- trailing-atr-candles [] (get-in sfx/fixtures [:wave3 :trailing-atr]))
+(defn- summer-xetr-candles []  (get-in sfx/fixtures [:wave3 :summer-xetr]))
+(defn- winter-xetr-candles []  (get-in sfx/fixtures [:wave3 :winter-xetr]))
 
 (defn- multi-day-oscillating-candles
   "40-day daily oscillating series spanning > 1 month so CAGR and MAR are finite."

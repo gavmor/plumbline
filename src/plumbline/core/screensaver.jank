@@ -4,29 +4,17 @@
   (:include "cmath")
   (:require [clojure.string :as str]
             [plumbline.core.backtest :as bt]
+            [plumbline.core.domain-tables :as dt]
             [plumbline.core.model :as m]
             [plumbline.core.sample-data :as sample]))
 
-(def default-cycle-sec 12.0)
-(def default-window-bars 36)
-(def default-arm-delay-sec 0.35)
+(def ^:private ss-cfg (:screensaver dt/tables))
 
-(def preset-slide-specs
-  [{:label "DE0007164600 (SAP)"  :isin "DE0007164600" :mic "XETR"}
-   {:label "NL0010273215 (ASML)" :isin "NL0010273215" :mic "XAMS"}
-   {:label "FR0000120271 (TTE)"  :isin "FR0000120271" :mic "XPAR"}
-   {:label "GB0009895292 (AZN)"  :isin "GB0009895292" :mic "XLON"}
-   {:label "US0378331005 (AAPL)" :isin "US0378331005" :mic "XETR"}])
-
-(def initial-state
-  {:active?          false
-   :started-at       0.0
-   :prior-fullscreen false
-   :activity-seq     0
-   :armed?           false
-   :arm-delay-sec    default-arm-delay-sec
-   :cycle-sec        default-cycle-sec
-   :window-bars      default-window-bars})
+(def default-cycle-sec     (:default-cycle-sec ss-cfg))
+(def default-window-bars   (:default-window-bars ss-cfg))
+(def default-arm-delay-sec (:default-arm-delay-sec ss-cfg))
+(def preset-slide-specs    (:preset-slide-specs ss-cfg))
+(def initial-state         (:initial-state ss-cfg))
 
 (defn valid-state?
   "Structural invariant predicate for the `:screensaver` sub-map in `app-state`."

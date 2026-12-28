@@ -1,0 +1,113 @@
+;; Declarative Studio UI option lists and initial state (DEFLATE-compressed into APE /zip/).
+{:preset-instruments
+ ["DE0007164600 (SAP)"
+  "NL0010273215 (ASML)"
+  "FR0000120271 (TTE)"
+  "GB0009895292 (AZN)"
+  "US0378331005 (AAPL)"]
+
+ :ccy-options                  ["EUR" "USD" "GBP" "CHF" "SEK"]
+ :interval-options             ["1m" "5m" "15m" "30m" "1h" "1d"]
+ :strategy-options             ["sma-crossover" "ema-crossover" "vwap-reversion" "buy-and-hold" "orb" "expr"]
+ :fill-timing-options          ["Next Open" "Same Close (Legacy)"]
+ :stop-kind-options            ["None" "Fixed %" "ATR" "Trailing ATR" "OR Low" "OR Mid"]
+ :stop-eval-options            ["Intraday H/L" "EOD Close"]
+ :sizing-kind-options          ["Fixed %" "Risk % (1R)"]
+ :eod-flat-options             ["None" "XETR" "XLON" "XPAR" "XAMS" "XMIL" "XMAD" "XSWX" "IEX"]
+ :bt-lower-view-options        ["Drawdown" "Exit Audit" "Trade Log" "Stop Ablation" "Excursion & Sweep"
+                                "Trade Replay" "Validation (O8)" "Column Cruncher (O9)"]
+ :bt-trade-filter-options      ["All" "Gaps" "Worst R"]
+ :bt-excursion-subview-options ["MAE Scatter" "MFE Giveback" "Stop Sweep" "E-Ratio"]
+ :bt-leak-reel-options         ["All" "Worst MAE" "Round-Trippers" "Stopped-Then-Ran" "Ambiguous"]
+ :bt-o8-subview-options        ["Walk-Forward" "Monte Carlo" "Plateau Grid" "Regimes & Stress"]
+ :bt-crunch-buckets-options    ["2" "3" "4" "5"]
+
+ :initial-studio-state
+ {:initialized?     false
+  :dark?            false
+  :active-tab       :explorer
+  :sync-tab         nil
+  :token            ""
+  :show-token-box?  false
+  :selected-inst    "DE0007164600 (SAP)"
+  :inst-input       "DE0007164600 (SAP)"
+  :inst-buf-last    "DE0007164600 (SAP)"
+  :inst-input-err   nil
+  :selected-mic     "XETR"
+  :currency-mode    [:auto-dominant]
+  :auto-mic-for     nil
+  :base-ccy         "EUR"
+  :interval         "5m"
+  :range            "1d"
+  :show-candles?    true
+  :show-sma?        true
+  :show-vwap?       true
+  :show-trades?     true
+  :log-x?           false
+  :tape-segment       "ALL"
+  :tape-min-size      0.0
+  :tape-currency-mode [:auto-dominant]
+  :tape-focus-idx     nil
+  :tape-scroll-to-idx nil
+  :tape-status-msg    ""
+  :strategy         "sma-crossover"
+  :fill-timing      :next-open
+  :data-source      :live
+  :local-file-path  ""
+  :local-candle-series nil
+  :local-file-errors nil
+  :fast-win         6.0
+  :slow-win         18.0
+  :z-band           0.006
+  :or-minutes       15.0
+  :min-gap-pct      0.0
+  :min-rvol         0.0
+  :fee-bps          5.0
+  :slippage-bps     2.0
+  :initial-capital  10000.0
+  :fx-hedged?       false
+  :show-pipeline?   false
+  :risk-drawer-open?     false
+  :risk-stop-kind        "None"
+  :risk-stop-val         2.0
+  :risk-eval-mode        "Intraday H/L"
+  :risk-sizing-kind      "Fixed %"
+  :risk-pct              1.0
+  :risk-phantom-atr      2.0
+  :risk-max-notional-pct 25.0
+  :risk-target-r         0.0
+  :risk-max-hold-bars    0.0
+  :risk-eod-flat         "None"
+  :risk-atr-win          14.0
+  :bt-lower-view         "Drawdown"
+  :bt-trade-filter       "All"
+  :bt-risk-err           nil
+  :bt-excursion-subview  "MAE Scatter"
+  :bt-mae-sweep-k        1.5
+  :bt-leak-filter        "All"
+  :bt-selected-trade-idx 0
+  :bt-replay-pad         10.0
+  :bt-replay-show-k?     true
+  :bt-verified-stop      nil
+  :bt-o8-subview         "Walk-Forward"
+  :bt-wfa-is             40.0
+  :bt-wfa-oos            20.0
+  :bt-wfa-anchored?      false
+  :bt-mc-trials          250.0
+  :bt-mc-seed            42.0
+  :bt-mc-max-dd          20.0
+  :bt-wfa-result         nil
+  :bt-mc-result          nil
+  :bt-plateau-result     nil
+  :bt-o8-err             nil
+  :o9-crunch-col         ":rvol"
+  :o9-crunch-buckets     "4"
+  :o9-filter-mode        nil
+  :o9-filter-preview     nil
+  :o9-verified-filter    nil
+  :o9-err                nil
+  :bt-cache-key     nil
+  :bt-result        nil
+  :trades-for-key   nil
+  :saved-files      []
+  :status-msg       ""}}

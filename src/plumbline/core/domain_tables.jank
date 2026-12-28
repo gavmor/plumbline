@@ -1,0 +1,8 @@
+(ns plumbline.core.domain-tables
+  "Loads Plumbline's declarative domain tables once from DEFLATE-compressed
+   `/zip/plumbline/domain-tables.edn` (or `resources/plumbline/domain-tables.edn`
+   in host-jank dev/test)."
+  (:require [kit.resource :as kres]))
+
+(def tables
+  (kres/read-edn! "plumbline/domain-tables.edn"))
