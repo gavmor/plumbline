@@ -1,6 +1,7 @@
 (ns plumbline.shell.cache
   (:include "fs_bridge.hpp")
   (:require [clojure.string :as str]
+            [kit.edn :as kedn]
             [plumbline.core.result :as r]))
 
 ;; Disk EDN cache + ETag persistence + safe text/EDN file IO.
@@ -15,10 +16,8 @@
       (r/err :io-error :file (str "Failed to read file: " path)))))
 
 (defn read-edn-safe [s]
-  (try
-    (r/ok (binding [*read-eval* false] (read-string s)))
-    (catch cpp/std.exception _
-      (r/err :edn-parse :edn "Failed to parse EDN payload"))))
+  (r/rmap-err (kedn/read-str s)
+              #(assoc % :code :edn-parse :msg "Failed to parse EDN payload")))
 
 (defn read-edn-file [path]
   (r/rbind (read-text-file path) read-edn-safe))
