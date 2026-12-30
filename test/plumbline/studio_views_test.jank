@@ -1,11 +1,8 @@
 (ns plumbline.studio-views-test
-  "Headless catamorphism tests for `plumbline.core.studio-views` (RFC #10 / Kit 0.4.11).
-   Uses ONLY `kit.ui-tree/collect-descriptors` and `kit.ui-tree/collect-surfaces`
-   (zero custom tree walkers, zero Xvfb, zero C++/ImGui) across all 4 Studio tabs,
-   O6/O7/O8/O9 sub-views, Error Modal, and Screensaver HUD."
-  (:require [clojure.test :refer [deftest is testing run-tests]]
-            [kit.ui-facade :as facade]
-            [kit.ui-tree :as tree]
+  "Pure unit tests for `plumbline.core.studio-views` projections and helpers.
+   Zero C++, zero Hiccup ASTs."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing run-tests]]
             [plumbline.core.backtest :as bt]
             [plumbline.core.experiment :as exp]
             [plumbline.core.features :as feat]
@@ -85,184 +82,116 @@
      :regimes    reg
      :o9-all     o9-all}))
 
-(defn- assert-valid-tree!
-  "Applies `kit.ui-tree/collect-descriptors` and `kit.ui-tree/collect-surfaces`
-   catamorphisms and validates every collected descriptor and surface."
-  [label tree {:keys [min-descriptors min-surfaces expect-ids]}]
-  (let [descs     (tree/collect-descriptors tree)
-        surfs     (tree/collect-surfaces tree)
-        desc-ids  (set (keep :id descs))
-        bad-descs (filterv (comp facade/invalid? facade/validate-descriptor) descs)
-        bad-surfs (filterv (comp facade/invalid? facade/validate-surface) surfs)
-        fn-cmds   (filterv #(fn? (:cmd %)) descs)]
-    (is (>= (count descs) (or min-descriptors 1))
-        (str label ": expected >= " (or min-descriptors 1) " descriptors, got " (count descs)))
-    (is (>= (count surfs) (or min-surfaces 1))
-        (str label ": expected >= " (or min-surfaces 1) " surfaces, got " (count surfs)))
-    (is (empty? bad-descs)
-        (str label ": invalid descriptors: " (pr-str (mapv facade/validate-descriptor bad-descs))))
-    (is (empty? bad-surfs)
-        (str label ": invalid surfaces: " (pr-str (mapv facade/validate-surface bad-surfs))))
-    (is (empty? fn-cmds)
-        (str label ": descriptors must be strictly Applicative data (no fn :cmd): " (pr-str fn-cmds)))
-    (doseq [eid expect-ids]
-      (is (contains? desc-ids eid)
-          (str label ": missing expected descriptor id " eid " in " (pr-str desc-ids))))))
-
-(deftest all-four-tabs-catamorphism-validation-test
+(deftest shared-selectors-and-tabs-projection-test
   (let [{:keys [base-st instrument cs tp trades segments filtered summary]} (build-fixtures)]
-    (testing "Tab 1 (:explorer) default + error-modal/token-box open"
-      (let [st-exp  (assoc base-st :active-tab :explorer)
-            data    {:instrument instrument :inst-warnings [(r/warn :venue-derived-isin "Fallback")]}
-            tree    (views/view-studio-frame st-exp data default-layout)
-            err-tx  (assoc-in (:tx st-exp) [:slots :candles] {:status :error :error "HTTP 500" :mode :live})
-            st-err  (assoc st-exp :tx err-tx :show-token-box? true :dark? true :inst-input-err "Bad check digit")
-            tree-er (views/view-studio-frame st-err data default-layout)]
-        (assert-valid-tree! "explorer/default" tree
-                            {:min-descriptors 10 :min-surfaces 2
-                             :expect-ids [:explorer :charts :tape :backtest
-                                          :top-refresh :top-screensaver
-                                          :inst-isin :inst-go :inst-presets :inst-base-ccy
-                                          :err-retry-all :err-dismiss :err-close]})
-        (assert-valid-tree! "explorer/token-open+error" tree-er
-                            {:min-descriptors 13 :min-surfaces 2
-                             :expect-ids [:top-net-error :top-token-input :top-apply-token]})))
+    (testing "Pure selector helpers"
+      (is (= "DE0007164600" (views/selected-isin base-st)))
+      (is (= :vwap-dist-bps (views/parse-o9-col-kw ":vwap-dist-bps")))
+      (is (= 4 (views/parse-o9-buckets "4")))
+      (is (= 2 (views/parse-o9-buckets "1")))
+      (is (some #(= "XETR" %) (views/available-venue-mics base-st instrument)))
+      (is (= "Auto" (first (views/available-candle-currencies base-st cs)))))
 
-    (testing "Tab 2 (:charts) toolbar surface + candle plot"
+    (testing "Tab 1 (:explorer) + error modal projection"
+      (let [vm     (views/project-explorer-tab base-st
+                                               {:instrument instrument
+                                                :inst-warnings [(r/warn :venue-derived-isin "Fallback")]}
+                                               default-layout)
+            err-tx (assoc-in (:tx base-st) [:slots :candles]
+                             {:status :error :error "HTTP 500" :mode :live})
+            em     (views/project-error-modal (assoc base-st :tx err-tx))]
+        (is (str/includes? (:header-line vm) "DE0007164600"))
+        (is (pos? (count (:mifid-rows vm))))
+        (is (pos? (count (:iex-rows vm))))
+        (is (pos? (count (:listing-rows vm))))
+        (is (pos? (count (:fx-rows vm))))
+        (is (= 1 (count (:warnings vm))))
+        (is (= 1 (count (:entries em))))
+        (is (str/includes? (:error-line (first (:entries em))) "HTTP 500"))))
+
+    (testing "Tab 2 (:charts) projection"
       (let [st-ch (assoc base-st :active-tab :charts :currency-mode [:explicit :EUR])
-            data  {:instrument    instrument
-                   :candle-series cs
-                   :trades        trades
-                   :venues        ["XETR" "XPAR"]
-                   :ccys          ["Auto" "EUR" "GBP"]}
-            tree  (views/view-studio-frame st-ch data default-layout)]
-        (assert-valid-tree! "charts/default" tree
-                            {:min-descriptors 20 :min-surfaces 3
-                             :expect-ids [:charts-venue :charts-ccy :charts-interval :charts-range
-                                          :charts-show-candles :charts-show-sma :charts-show-vwap
-                                          :charts-show-trades :charts-log-x]})))
+            vm    (views/project-charts-tab st-ch
+                                            {:instrument instrument :candle-series cs :trades trades
+                                             :venues ["XETR" "XPAR"] :ccys ["Auto" "EUR" "GBP"]}
+                                            default-layout)]
+        (is (str/includes? (:status-line vm) "Venue: XETR"))
+        (is (str/includes? (:status-line vm) "CCY: EUR (explicit)"))
+        (is (pos? (:price-h vm)))
+        (is (pos? (:vol-h vm)))))
 
-    (testing "Tab 3 (:tape) populated 126-print tape + empty quiet-bond tape"
-      (let [st-tp  (assoc base-st :active-tab :tape :tape-focus-idx 5 :tape-status-msg "Exported")
-            data   {:instrument instrument :tape tp :venues ["XETR"] :ccys ["Auto" "EUR"]
-                    :segments segments :filtered filtered :summary summary}
-            tree   (views/view-studio-frame st-tp data default-layout)
-            data0  {:instrument instrument :tape nil :venues ["SINT"] :ccys ["Auto"]
-                    :segments ["ALL"] :filtered [] :summary {:print-count 0 :block-count 0}}
-            tree0  (views/view-studio-frame st-tp data0 default-layout)
-            descs0 (tree/collect-descriptors tree0)
-            blk0   (first (filter #(= :tape-next-block (:id %)) descs0))
-            exp0   (first (filter #(= :tape-export-csv (:id %)) descs0))]
-        (assert-valid-tree! "tape/populated" tree
-                            {:min-descriptors 18 :min-surfaces 3
-                             :expect-ids [:tape-venue :tape-segment :tape-ccy :tape-min-size
-                                          :tape-next-block :tape-export-csv]})
-        (assert-valid-tree! "tape/empty-disabled" tree0
-                            {:min-descriptors 18 :min-surfaces 3
-                             :expect-ids [:tape-next-block :tape-export-csv]})
-        (is (string? (:disabled-reason blk0)) "Empty tape Next Block must carry :disabled-reason")
-        (is (string? (:disabled-reason exp0)) "Empty tape Export CSV must carry :disabled-reason")))))
+    (testing "Tab 3 (:tape) populated & empty quiet-bond projections"
+      (let [st-tp (assoc base-st :active-tab :tape :tape-focus-idx 5 :tape-status-msg "Exported")
+            vm    (views/project-tape-tab st-tp
+                                          {:instrument instrument :tape tp :venues ["XETR"]
+                                           :ccys ["Auto" "EUR"] :segments segments
+                                           :filtered filtered :summary summary}
+                                          default-layout)
+            vm0   (views/project-tape-tab st-tp
+                                          {:instrument instrument :tape nil :venues ["SINT"]
+                                           :ccys ["Auto"] :segments ["ALL"]
+                                           :filtered [] :summary {:print-count 0 :block-count 0}}
+                                          default-layout)]
+        (is (= 7 (count (:kpi-items vm))))
+        (is (str/includes? (:info-line vm) "Focus row #5"))
+        (is (nil? (get-in vm [:toolbar :next-block-disabled])))
+        (is (string? (get-in vm0 [:toolbar :next-block-disabled])))
+        (is (string? (get-in vm0 [:toolbar :export-csv-disabled])))))))
 
-(deftest backtest-o6-o7-o8-o9-catamorphism-validation-test
-  (let [{:keys [base-st cs bt-res o7 ablation regimes o9-all]} (build-fixtures)
-        bt-data {:candle-series cs
-                 :warnings      []
-                 :o7            o7
-                 :ablation      ablation
-                 :regimes       regimes
-                 :o9-all        o9-all}]
-    (testing "Tab 4 (:backtest) Drawdown + O6 Risk Core variants + Exit Audit + Trade Log + Stop Ablation"
-      (let [st-dd   (assoc base-st :active-tab :backtest :bt-lower-view "Drawdown")
-            st-atr  (assoc st-dd :risk-drawer-open? true :risk-stop-kind "ATR" :risk-sizing-kind "Risk % (1R)"
-                           :bt-lower-view "Exit Audit" :show-pipeline? true)
-            st-ph   (assoc st-dd :risk-drawer-open? true :risk-stop-kind "None" :risk-sizing-kind "Risk % (1R)"
-                           :bt-lower-view "Stop Ablation" :data-source :local)
-            st-orb  (assoc st-dd :strategy "orb" :risk-drawer-open? true :risk-stop-kind "OR Low"
-                           :risk-sizing-kind "Risk % (1R)" :bt-lower-view "Trade Log")
-            st-nobt (assoc st-dd :bt-result nil)]
-        (assert-valid-tree! "backtest/drawdown" (views/view-studio-frame st-dd bt-data default-layout)
-                            {:min-descriptors 25 :min-surfaces 5
-                             :expect-ids [:bt-range :bt-strategy :bt-fill-timing :bt-risk-open :bt-lower-view :bt-save-edn]})
-        (assert-valid-tree! "backtest/o6-atr+exit-audit" (views/view-studio-frame st-atr bt-data default-layout)
-                            {:min-descriptors 30 :min-surfaces 6
-                             :expect-ids [:bt-risk-stop-kind :bt-risk-stop-val :bt-risk-eval-mode
-                                          :bt-risk-sizing-kind :bt-risk-pct :bt-risk-max-notional]})
-        (assert-valid-tree! "backtest/o6-phantom+ablation+local" (views/view-studio-frame st-ph bt-data default-layout)
-                            {:min-descriptors 30 :min-surfaces 6
-                             :expect-ids [:bt-risk-phantom-atr :bt-use-live]})
-        (assert-valid-tree! "backtest/o6-orb-or-low+trade-log" (views/view-studio-frame st-orb bt-data default-layout)
-                            {:min-descriptors 30 :min-surfaces 6
-                             :expect-ids [:bt-or-minutes :bt-min-gap-pct :bt-min-rvol :bt-trade-filter]})
-        (assert-valid-tree! "backtest/no-bt-result" (views/view-studio-frame st-nobt bt-data default-layout)
-                            {:min-descriptors 20 :min-surfaces 5
-                             :expect-ids [:bt-save-edn]})
-        (is (facade/valid? (facade/validate-descriptor (surf/inspect-trade-descriptor 0)))
-            "Trade Log 1-click Inspect descriptor passes validate-descriptor")))
+(deftest backtest-o6-o7-o8-o9-and-screensaver-projections-test
+  (let [{:keys [base-st cs bt-res o7 ablation regimes o9-all]} (build-fixtures)]
+    (testing "Tab 4 (:backtest) + Exit Audit + Trade Log + Stop Ablation"
+      (let [bm  (views/project-backtest-tab (assoc base-st :active-tab :backtest)
+                                            {:candle-series cs :warnings []}
+                                            default-layout)
+            ea  (views/project-exit-audit bt-res 240.0)
+            tl  (views/project-trade-log base-st bt-res 240.0)
+            abl (views/project-stop-ablation ablation 240.0)]
+        (is (= 7 (count (get-in bm [:kpi-rows :row1]))))
+        (is (= 7 (count (get-in bm [:kpi-rows :row2]))))
+        (is (str/includes? (:summary-line ea) "Audit: Gap Stops="))
+        (is (pos? (count (:shown tl))))
+        (is (= :ok (:status abl)))
+        (is (= 3 (count (:rows abl))))))
 
-    (testing "O7 Excursion & Sweep (all 4 sub-views) + Trade Replay"
-      (doseq [esv ["MAE Scatter" "MFE Giveback" "Stop Sweep" "E-Ratio"]]
-        (let [st-o7 (assoc base-st :active-tab :backtest
-                           :bt-lower-view "Excursion & Sweep"
-                           :bt-excursion-subview esv)]
-          (assert-valid-tree! (str "backtest/o7-" esv)
-                              (views/view-studio-frame st-o7 bt-data default-layout)
-                              {:min-descriptors 28 :min-surfaces 5
-                               :expect-ids [:bt-excursion-subview :bt-mae-sweep-k :bt-verify-stop]})))
-      (let [st-rep (assoc base-st :active-tab :backtest :bt-lower-view "Trade Replay")]
-        (assert-valid-tree! "backtest/o7-trade-replay"
-                            (views/view-studio-frame st-rep bt-data default-layout)
-                            {:min-descriptors 30 :min-surfaces 5
-                             :expect-ids [:bt-leak-filter :bt-replay-prev :bt-replay-next
-                                          :bt-replay-pad :bt-replay-show-k :bt-verify-stop]})))
+    (testing "O7 Excursion & Sweep + Trade Replay"
+      (let [exc (views/project-excursion-sweep base-st bt-res o7 240.0)
+            rep (views/project-trade-replay base-st o7 240.0)]
+        (is (false? (:waiting? exc)))
+        (is (str/includes? (:heat-budget-str exc) "Heat Budget: Win MAE"))
+        (is (false? (:waiting? rep)))
+        (is (false? (:empty? rep)))
+        (is (str/includes? (:anatomy-str rep) "Trade #1"))))
 
-    (testing "O8 Validation (all 4 sub-views)"
-      (doseq [[sub expect-id] [["Walk-Forward"     :bt-run-wfa]
-                               ["Monte Carlo"      :bt-run-mc]
-                               ["Plateau Grid"     :bt-run-plateau]
-                               ["Regimes & Stress" :bt-o8-subview]]]
-        (let [st-o8 (assoc base-st :active-tab :backtest
-                           :bt-lower-view "Validation (O8)"
-                           :bt-o8-subview sub)]
-          (assert-valid-tree! (str "backtest/o8-" sub)
-                              (views/view-studio-frame st-o8 bt-data default-layout)
-                              {:min-descriptors 26 :min-surfaces 5
-                               :expect-ids [:bt-o8-subview expect-id]}))))
+    (testing "O8 Validation sub-views"
+      (doseq [sub ["Walk-Forward" "Monte Carlo" "Plateau Grid" "Regimes & Stress"]]
+        (let [vm (views/project-o8-validation (assoc base-st :bt-o8-subview sub) true regimes 260.0)]
+          (is (= sub (:subview vm)))
+          (is (false? (:waiting? vm))))))
 
     (testing "O9 Column Cruncher (populated :vwap-dist-bps + degenerate :gap-pct)"
-      (let [st-o9-ok  (assoc base-st :active-tab :backtest
-                             :bt-lower-view "Column Cruncher (O9)"
-                             :o9-crunch-col ":vwap-dist-bps")
-            st-o9-deg (assoc st-o9-ok :o9-crunch-col ":gap-pct")
-            tree-ok   (views/view-studio-frame st-o9-ok bt-data default-layout)
-            tree-deg  (views/view-studio-frame st-o9-deg bt-data default-layout)
-            deg-descs (tree/collect-descriptors tree-deg)
-            deg-excl  (first (filter #(= :o9-exclude-worst (:id %)) deg-descs))]
-        (assert-valid-tree! "backtest/o9-vwap-dist" tree-ok
-                            {:min-descriptors 30 :min-surfaces 6
-                             :expect-ids [:o9-crunch-col :o9-crunch-buckets
-                                          :o9-exclude-worst :o9-keep-top
-                                          :o9-verify-filter :o9-clear-filter]})
-        (assert-valid-tree! "backtest/o9-gap-pct-degenerate" tree-deg
-                            {:min-descriptors 30 :min-surfaces 6
-                             :expect-ids [:o9-crunch-col :o9-exclude-worst]})
-        (is (string? (:disabled-reason deg-excl))
-            "Degenerate :gap-pct Exclude Worst must carry non-blank :disabled-reason")))))
+      (let [vm-ok  (views/project-column-cruncher (assoc base-st :o9-crunch-col ":vwap-dist-bps") o9-all 260.0)
+            vm-deg (views/project-column-cruncher (assoc base-st :o9-crunch-col ":gap-pct") o9-all 260.0)]
+        (is (true? (get-in vm-ok [:buckets-view :ok?])))
+        (is (nil? (get-in vm-ok [:toolbar :exclude-worst-disabled])))
+        (is (false? (get-in vm-deg [:buckets-view :ok?])))
+        (is (string? (get-in vm-deg [:toolbar :exclude-worst-disabled])))))
 
-(deftest screensaver-hud-catamorphism-validation-test
-  (let [{:keys [base-st cs]} (build-fixtures)
-        pl    (ss/build-playlist {:current-inst     (:selected-inst base-st)
-                                  :current-isin     "DE0007164600"
-                                  :current-mic      "XETR"
-                                  :current-currency "EUR"
-                                  :current-candles  (m/series-candles cs)
-                                  :fast-win         6
-                                  :slow-win         18})
-        ss-st (ss/enter ss/initial-state 0.0 false 0)
-        frame (ss/project-frame ss-st pl 1.0)
-        tree  (views/view-screensaver base-st frame default-layout)]
-    (assert-valid-tree! "screensaver/hud" tree
-                        {:min-descriptors 1 :min-surfaces 1
-                         :expect-ids [:screensaver-exit]})))
+    (testing "Screensaver HUD projection"
+      (let [pl    (ss/build-playlist {:current-inst     (:selected-inst base-st)
+                                      :current-isin     "DE0007164600"
+                                      :current-mic      "XETR"
+                                      :current-currency "EUR"
+                                      :current-candles  (m/series-candles cs)
+                                      :fast-win         6
+                                      :slow-win         18})
+            ss-st (ss/enter ss/initial-state 0.0 false 0)
+            frame (ss/project-frame ss-st pl 1.0)
+            vm    (views/project-screensaver frame default-layout)]
+        (is (str/includes? (:title-line vm) "XETR"))
+        (is (str/includes? (:slide-line vm) "Slide 1/"))
+        (is (pos? (:price-h vm)))
+        (is (pos? (:vol-h vm)))))))
 
 (defn -main [& _args]
   (let [{:keys [fail error]} (run-tests 'plumbline.studio-views-test)]

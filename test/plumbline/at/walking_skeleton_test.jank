@@ -1,6 +1,6 @@
 (ns plumbline.at.walking-skeleton-test
   (:require [clojure.test :refer [deftest is testing run-tests]]
-            [kit.test-driver :as td]
+            [kit.imgui-te :as te]
             [plumbline.at.facade :as at]))
 
 (deftest studio-walking-skeleton-test
@@ -16,12 +16,11 @@
           (is (contains? labels "Range")
               (str "Expected Charts toolbar 'Range' combo after tab switch; got: " labels)))
 
-        (testing "Missing widget label returns structured :widget-not-found with live visible labels"
-          (let [miss (td/click! "Nonexistent Button")]
+        (testing "Missing widget label returns structured :te-error"
+          (let [miss (te/click! "**/Nonexistent Button")]
             (is (= :err (first miss)))
-            (is (= :widget-not-found (get-in miss [1 :code])))
-            (is (vector? (get-in miss [1 :visible])))
-            (is (some #(= "Charts" %) (get-in miss [1 :visible])))))
+            (is (= :te-error (get-in miss [1 :code])))
+            (is (string? (get-in miss [1 :msg])))))
 
         (testing "Backend-aware screenshot behavior"
           (let [shot-path "/tmp/plumbline-walking-skeleton.png"

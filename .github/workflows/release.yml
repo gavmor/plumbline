@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@v0.4.12
+    uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@v0.5.6
     with:
       artifact-name: plumbline-apes
       test-command: |
@@ -63,6 +63,7 @@ jobs:
       SEQUENTIAL: "1"
       JOBS: "2"
       JANK_COSMO_OPT: "-Os"
+      MISE_DISABLE_TOOLS: "leiningen"
     steps:
       - name: Checkout app
         uses: actions/checkout@v4
@@ -85,11 +86,19 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libstdc++-14-dev gcc-14 g++-14 libxml2
+      - name: Install Leiningen 2.11.2
+        run: |
+          mkdir -p "$HOME/.lein/self-installs"
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o /tmp/lein
+          sudo install -m 0755 /tmp/lein /usr/local/bin/lein
+          curl -fsSL --retry 3 https://github.com/technomancy/leiningen/releases/download/2.11.2/leiningen-2.11.2-standalone.jar \
+            -o "$HOME/.lein/self-installs/leiningen-2.11.2-standalone.jar"
       - name: Install mise + kit toolchain
         uses: jdx/mise-action@v2
         with:
           install: true
           cache: true
+          cache_key_prefix: mise-v1
           working_directory: kit
       - name: Install lein-cosmo plugin
         working-directory: kit/lein-cosmo
@@ -101,26 +110,26 @@ jobs:
         with:
           path: ~/.cache/cljn-cosmo
           key: cljn-cosmo-prebuilt-${{ runner.os }}-${{ runner.arch }}-${{ steps.kit.outputs.version }}-
-      - name: Cache test-driver GUI/bridge objects
+      - name: Cache test-engine GUI/bridge objects
         uses: actions/cache@v4
         with:
-          path: app/target/obj-plumbline-studio-td
-          key: kit-gui-td-obj-${{ steps.kit.outputs.ref }}-${{ hashFiles('kit/cpp/**', 'kit/lein-cosmo/src/leiningen/cosmo/build.clj', 'app/app.edn') }}
-      - name: Build plumbline-studio-td.com (:ui/test-driver)
+          path: app/target/obj-plumbline-studio-te
+          key: kit-gui-te-obj-${{ steps.kit.outputs.ref }}-${{ hashFiles('kit/cpp/**', 'kit/lein-cosmo/src/leiningen/cosmo/build.clj', 'app/app.edn') }}
+      - name: Build plumbline-studio-te.com (:ui/imgui-test-engine)
         working-directory: kit
         run: |
           mkdir -p "$GITHUB_WORKSPACE/kit/target/tmp" "$GITHUB_WORKSPACE/app/target/tmp"
-          find "$GITHUB_WORKSPACE/app/target/obj-plumbline-studio-td" -name '*.o' \
-            ! -name 'gen_*' ! -name 'gui_main_*' ! -name 'plot_bridge_*' ! -name 'kit_test_driver*' \
+          find "$GITHUB_WORKSPACE/app/target/obj-plumbline-studio-te" -name '*.o' \
+            ! -name 'gen_*' ! -name 'gui_main_*' ! -name 'plot_bridge_*' ! -name 'imgui_te_bridge*' \
             -exec touch {} + 2>/dev/null || true
           cat > "$GITHUB_WORKSPACE/app/app.edn" <<EOF
-          {:app/name "plumbline-td"
+          {:app/name "plumbline-te"
            :kit/version "${{ steps.kit.outputs.version }}"
            :binaries
-           [{:name "plumbline-studio-td"
+           [{:name "plumbline-studio-te"
              :kind :gui
              :entry plumbline.studio
-             :capabilities #{:ui/core :ui/plots :ui/nodes :ui/test-driver :net/http :data/json}}]
+             :capabilities #{:ui/core :ui/plots :ui/nodes :ui/imgui-test-engine :net/http :data/json}}]
            :source-paths ["src"]
            :resource-paths ["resources"]}
           EOF
@@ -129,13 +138,14 @@ jobs:
       - name: Run Studio GOOS acceptance tests (null backend)
         working-directory: app
         env:
-          PLUMBLINE_STUDIO_BIN: ./target/plumbline-studio-td.com
+          PLUMBLINE_STUDIO_BIN: ./target/plumbline-studio-te.com
           PLUMBLINE_AT_BACKEND: null
         run: |
           KIT_DIR="$(find "$HOME/.cache/cljn-cosmo/kits/${{ steps.kit.outputs.version }}" -mindepth 1 -maxdepth 1 -type d | head -1)"
           test -n "$KIT_DIR" || { echo "could not locate prebuilt kit directory" >&2; exit 1; }
           JANK_BIN="$KIT_DIR/.toolchain/host-jank/usr/local/bin/jank"
-          chmod +x target/plumbline-studio-td.com
+          chmod +x target/plumbline-studio-te.com
+          ./target/plumbline-studio-te.com --null-backend --te-smoke --te-junit target/te-smoke-junit.xml
           "$JANK_BIN" --module-path "src:test:$KIT_DIR/src" -I "$KIT_DIR/cpp" run-main plumbline.at.walking-skeleton-test
           "$JANK_BIN" --module-path "src:test:$KIT_DIR/src" -I "$KIT_DIR/cpp" run-main plumbline.at.studio-acceptance-test
           "$JANK_BIN" --module-path "src:test:$KIT_DIR/src" -I "$KIT_DIR/cpp" run-main plumbline.at.wave1-probe-test

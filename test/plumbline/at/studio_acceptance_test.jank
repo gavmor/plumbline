@@ -220,12 +220,11 @@
           (at/stop-studio! ctx))))))
 
 (deftest o5-virtualized-28k-tape-clipper-scroll-test
-  (testing "RFC #2 (Kit 0.4.3 ImGuiListClipper + td/wheel!): 28,398-print tape clips O(visible) widgets, scrolls smoothly mid-tape with sticky headers, and jumps to Next Block"
+  (testing "RFC #2 (Kit 0.5 ImGuiListClipper + te/scroll-to-y!): 28,398-print tape clips O(visible) widgets, scrolls smoothly mid-tape with sticky headers, and jumps to Next Block"
     (let [ctx (at/start-studio! {:mock? true
                                  :env   {"PLUMBLINE_TAB"              "tape"
                                          "PLUMBLINE_SYNTH_TAPE_COUNT" "28398"}})]
       (try
-        (at/step! ctx 4)
         (let [ws0     (at/visible-widgets ctx)
               labels0 (set (map :label ws0))]
           (is (seq (at/visible-labels-matching ctx ["Showing 28398 prints (virtualized scroll)"]))
@@ -237,8 +236,8 @@
           (is (contains? labels0 "SYNTH-0")
               "Expected initial opening print SYNTH-0 visible at top of tape")
 
-          ;; Scroll down aggressively with td/wheel! over an active row in the clipped table
-          (at/wheel! ctx "SYNTH-0" -30.0)
+          ;; Scroll down aggressively inside the clipped tape table via ImGui Test Engine
+          (at/scroll-to-y! ctx "mifid-tape-table" 5000.0)
           (let [ws1     (at/visible-widgets ctx)
                 labels1 (set (map :label ws1))
                 synths  (filter #(and (string? %) (str/starts-with? % "SYNTH-")) labels1)]
@@ -248,7 +247,7 @@
             (is (not (contains? labels1 "SYNTH-0"))
                 "Expected opening row SYNTH-0 to be clipped out after scrolling down (IsItemVisible pruning)")
             (is (seq synths)
-                (str "Expected later SYNTH-* rows visible after wheel scroll; got: " (pr-str synths))))
+                (str "Expected later SYNTH-* rows visible after scrolling; got: " (pr-str synths))))
 
           ;; Jump directly to next institutional block print (>= 50k) via IncludeItemByIndex + SetScrollHereY
           (at/next-tape-block! ctx)

@@ -1,10 +1,10 @@
 (ns plumbline.studio
+  "Plumbline Studio — Thin immediate-mode shell (`kit.imgui` v0.5.6) over pure
+   domain view-models (`plumbline.core.studio-views`, `plumbline.core.ui-surfaces`)."
   (:include "plot_bridge.hpp")
   (:require [clojure.string :as str]
             [kit.diag :as diag]
-            [kit.ui-components :as ui]
-            [kit.ui-facade :as facade]
-            [kit.ui-tree :as tree]
+            [kit.imgui :as ui]
             [plumbline.core.api :as api]
             [plumbline.core.backtest :as bt]
             [plumbline.core.excursion-views :as excv]
@@ -26,68 +26,47 @@
             [plumbline.core.venue :as venue]
             [plumbline.shell.cache :as cache]
             [plumbline.shell.transport :as tx])
-  (:refer-global :rename {ui.set_palette            set-palette!
-                          ui.elapsed_seconds        elapsed-seconds
-                          ui.fullscreen             fullscreen?
-                          ui.set_fullscreen         set-fullscreen!
-                          ui.input_activity_sequence activity-sequence
-                          ui.clear_pending_input    clear-pending-input!
-                          ui.begin_root             begin-root
-                          ui.end_root               end-root
-                          ui.begin_table_ex         begin-table-ex
-                          ui.table_setup_column     table-setup-col
-                          ui.table_headers_row      table-headers-row
-                          ui.table_next_row         table-next-row
-                          ui.table_next_column      table-next-col
-                          ui.end_table              end-table
-                          ui.text                   text
-                          ui.text_colored           text-colored
-                          ui.text_wrapped           text-wrapped
-                          ui.push_font_bold         push-font-bold
-                          ui.pop_font               pop-font
-                          ui.open_popup             open-popup!
-                          ui.begin_popup_modal      begin-popup-modal
-                          ui.end_popup              end-popup
-                          ui.close_current_popup    close-current-popup!
-                          ui.same_line              same-line
-                          ui.separator_text         separator-text
-                          ui.dummy                  dummy
-                          ui.content_avail_x        content-avail-x
-                          ui.content_avail_y        content-avail-y
-                          ui.begin_plot_axes        begin-plot-axes
-                          ui.end_plot               end-plot
-                          ui.named_series_clear     named-series-clear!
-                          ui.named_series_push      named-series-push!
-                          ui.plot_named_line        plot-named-line
-                          ui.plot_named_segments    plot-named-segments
-                          ui.plot_named_bars        plot-named-bars
-                          ui.plot_named_scatter     plot-named-scatter
-                          ui.ohlc_clear             ohlc-clear!
-                          ui.ohlc_push              ohlc-push!
-                          ui.plot_ohlc_candles      plot-ohlc-candles
-                          ui.plot_vline             plot-vline
-                          ui.nodes_begin            nodes-begin
-                          ui.nodes_end              nodes-end
-                          ui.node_begin             node-begin
-                          ui.node_end               node-end
-                          ui.node_input             node-input
-                          ui.node_output            node-output
-                          ui.node_link              node-link
-                          ui.node_title_color       node-title-color
-                          ui.node_title_color_pop   node-title-color-pop}))
-
-;; Plumbline Studio — Thin Imperative Shell over Pure Initial Encoding (`plumbline.core.studio-views`).
-;; Architectural invariants (RFC #10 / Kit 0.4.11):
-;; - All view trees are built purely in `plumbline.core.studio-views` with first-class
-;;   `kit.ui-facade` descriptors and surfaces (zero `.ui-facade-allow`, zero `case`).
-;; - All layout + facade widgets interpret through `kit.ui-components/render!` with
-;;   tiny domain handlers (`app-handlers`) for ImPlot, imnodes, modals, and clipped tables.
-;; - All user commands route through one central `emit!` handler with flat HashMap dispatch.
-;; - Reactive `add-watch` observer uploads ImPlot buffers ONLY when data/params change.
+  (:refer-global :rename {ui.set_palette                  set-palette!
+                          ui.elapsed_seconds              elapsed-seconds
+                          ui.fullscreen                   fullscreen?
+                          ui.set_fullscreen               set-fullscreen!
+                          ui.input_activity_sequence      activity-sequence
+                          ui.clear_pending_input          clear-pending-input!
+                          ui.content_avail_x              content-avail-x
+                          ui.content_avail_y              content-avail-y
+                          ui.text_line_height_with_spacing text-line-height-with-spacing
+                          ui.set_scroll_here_y            set-scroll-here-y!
+                          ui.begin_plot_axes              begin-plot-axes
+                          ui.end_plot                     end-plot
+                          ui.named_series_clear           named-series-clear!
+                          ui.named_series_push            named-series-push!
+                          ui.plot_named_line              plot-named-line
+                          ui.plot_named_segments          plot-named-segments
+                          ui.plot_named_bars              plot-named-bars
+                          ui.plot_named_scatter           plot-named-scatter
+                          ui.ohlc_clear                   ohlc-clear!
+                          ui.ohlc_push                    ohlc-push!
+                          ui.plot_ohlc_candles            plot-ohlc-candles
+                          ui.plot_vline                   plot-vline
+                          ui.nodes_begin                  nodes-begin
+                          ui.nodes_end                    nodes-end
+                          ui.node_begin                   node-begin
+                          ui.node_end                     node-end
+                          ui.node_input                   node-input
+                          ui.node_output                  node-output
+                          ui.node_link                    node-link
+                          ui.node_title_color             node-title-color
+                          ui.node_title_color_pop         node-title-color-pop}))
 
 (def cache-dir "data/cache")
 
 (def preset-instruments surf/preset-instruments)
+
+(def ^:private muted-rgb   [0.45 0.48 0.52])
+(def ^:private info-rgb    [0.16 0.44 0.68])
+(def ^:private ok-rgb      [0.14 0.56 0.30])
+(def ^:private warn-rgb    [0.72 0.44 0.08])
+(def ^:private danger-rgb  [0.80 0.25 0.18])
 
 (defn- valid-currency-mode? [cm]
   (and (vector? cm)
@@ -680,7 +659,7 @@
   (maybe-auto-select-venue!)
   (maybe-dispatch-live-trades!))
 
-;; ---------- Initialization (Flat HashMap Dispatch, Zero `case`) ----------
+;; ---------- Initialization ----------
 
 (def ^:private isin->default-mic
   {"NL0010273215" "XAMS"
@@ -862,6 +841,20 @@
                :auto-mic-for       (when-not known? code))
         (dispatch-all-data!)))))
 
+(defn- select-venue! [mic]
+  (let [tape-tab? (= :tape (:active-tab @app-state))]
+    (swap! app-state assoc
+           :selected-mic       mic
+           :currency-mode      [:auto-dominant]
+           :tape-segment       "ALL"
+           :tape-currency-mode [:auto-dominant]
+           :tape-focus-idx     nil
+           :tape-scroll-to-idx nil
+           :tape-status-msg    "")
+    (dispatch-candles-only!)
+    (when tape-tab?
+      (dispatch-trades-only!))))
+
 (defn- format-ingest-error-lines [err-map]
   (let [row-errs (:errors err-map)]
     (if (seq row-errs)
@@ -894,6 +887,42 @@
                    :status-msg          (str "Loaded " (count (m/series-candles cs)) " local bars from " p)))
           (swap! app-state assoc
                  :local-file-errors (format-ingest-error-lines (second parsed))))))))
+
+(defn- export-tape-csv! []
+  (let [st    @app-state
+        tp    (current-trade-tape st)
+        {:keys [filtered]} (cached-tape-view tp (:tape-segment st) (:tape-min-size st))
+        total (count filtered)
+        isin  (views/selected-isin st)
+        mic   (:selected-mic st)
+        path  (str "results/tape-" isin "-" mic ".csv")
+        csv-r (export/export-rows :csv :transactions filtered)]
+    (if (r/ok? csv-r)
+      (let [wr (cache/write-text-file! path (second csv-r))]
+        (if (r/ok? wr)
+          (swap! app-state assoc :tape-status-msg (str "Exported " total " prints to " path))
+          (swap! app-state assoc :tape-status-msg (str "Export failed: " (get-in wr [1 :msg])))))
+      (swap! app-state assoc :tape-status-msg (str "Export failed: " (get-in csv-r [1 :msg]))))))
+
+(defn- save-result-edn! []
+  (let [st     @app-state
+        bt-res (:bt-result st)]
+    (when bt-res
+      (let [path (str "results/studio-" (:strategy st) "-" (long (tx/now-epoch-sec)) ".edn")]
+        (cache/write-edn-file! path
+                               {:schema/version    1
+                                :risk              (:risk bt-res)
+                                :kpis              (:kpis bt-res)
+                                :exit-attribution  (:exit-attribution bt-res)
+                                :excursion-summary (:excursion-summary bt-res)
+                                :risk-audit        (:risk-audit bt-res)
+                                :trades            (:trades bt-res)
+                                :warnings          (:warnings bt-res)
+                                :curves            {:equity   (:equity-curve bt-res)
+                                                    :drawdown (:drawdown-curve bt-res)}})
+        (swap! app-state assoc
+               :status-msg  (str "Saved " path)
+               :saved-files (cache/list-edn-files "results"))))))
 
 (defn- run-verify-stop! [st]
   (when-let [cs (current-candle-series st)]
@@ -961,47 +990,6 @@
           (swap! app-state assoc :bt-plateau-result plat :bt-o8-err nil))
         (swap! app-state assoc :bt-o8-err (get-in g-res [1 :msg] "Plateau grid failed"))))))
 
-;; ---------- Screensaver Lifecycle (Flat HashMap Effects, Zero `case`) ----------
-
-(def ^:private screensaver-effect-handlers
-  {:clear-pending-input (fn [_] (clear-pending-input!))
-   :set-fullscreen      (fn [arg] (set-fullscreen! (boolean arg)))})
-
-(defn- apply-screensaver-effects! [effects]
-  (each! (fn [[tag arg]]
-           (when-let [f (get screensaver-effect-handlers tag)]
-             (f arg)))
-         effects))
-
-(defn- enter-screensaver! []
-  (let [st       @app-state
-        cs       (current-candle-series st)
-        candles  (if cs (m/series-candles cs) [])
-        act-ccy  (or (some-> cs m/series-meta :selected-currency name)
-                     (some-> (first candles) :currency name)
-                     "EUR")
-        playlist (ss/build-playlist {:current-inst     (:selected-inst st)
-                                     :current-isin     (views/selected-isin st)
-                                     :current-mic      (:selected-mic st)
-                                     :current-currency act-ccy
-                                     :current-candles  candles
-                                     :fast-win         (long (:fast-win st))
-                                     :slow-win         (long (:slow-win st))})
-        prior-fs (boolean (fullscreen?))
-        now      (double (elapsed-seconds))]
-    (reset! screensaver-playlist-cache playlist)
-    (set-fullscreen! true)
-    (let [act (long (activity-sequence))]
-      (swap! app-state update :screensaver ss/enter now prior-fs act))))
-
-(defn- exit-screensaver! []
-  (let [[next-ss effects] (ss/exit (:screensaver @app-state))]
-    (reset! screensaver-playlist-cache nil)
-    (swap! app-state assoc :screensaver next-ss)
-    (apply-screensaver-effects! effects)))
-
-;; ---------- Central Command Router (`emit!`, Flat HashMap Dispatch) ----------
-
 (defn- stage-o9-filter! [mode]
   (let [st     @app-state
         bt-res (:bt-result st)]
@@ -1041,683 +1029,1090 @@
         cs     (current-candle-series st)
         bt-res (:bt-result st)]
     (when (and cs bt-res)
-      (let [o7                    (exp/cached-o7-analytics o7-analytics-cache cs bt-res)
-            {:keys [count idx]}   (views/resolve-selected-replay-trade st o7)]
+      (let [o7                  (exp/cached-o7-analytics o7-analytics-cache cs bt-res)
+            {:keys [count idx]} (views/resolve-selected-replay-trade st o7)]
         (when (pos? count)
           (let [next-idx (long (max 0 (min (dec count) (+ idx delta))))]
             (swap! app-state assoc :bt-selected-trade-idx next-idx)))))))
 
-(def ^:private cmd-handlers
-  {:studio/open-error-modal
-   (fn [_] (open-popup! views/error-modal-title))
+;; ---------- Screensaver Lifecycle ----------
 
-   :studio/retry-all-errors
-   (fn [_]
-     (dispatch-all-data!)
-     (close-current-popup!))
+(def ^:private screensaver-effect-handlers
+  {:clear-pending-input (fn [_] (clear-pending-input!))
+   :set-fullscreen      (fn [arg] (set-fullscreen! (boolean arg)))})
 
-   :studio/dismiss-errors
-   (fn [_]
-     (let [tx-atm (atom (:tx @app-state))]
-       (tx/clear-errors! tx-atm cache-dir)
-       (swap! app-state assoc :tx @tx-atm))
-     (close-current-popup!))
+(defn- apply-screensaver-effects! [effects]
+  (each! (fn [[tag arg]]
+           (when-let [f (get screensaver-effect-handlers tag)]
+             (f arg)))
+         effects))
 
-   :studio/close-error-modal
-   (fn [_] (close-current-popup!))
+(defn- enter-screensaver! []
+  (let [st       @app-state
+        cs       (current-candle-series st)
+        candles  (if cs (m/series-candles cs) [])
+        act-ccy  (or (some-> cs m/series-meta :selected-currency name)
+                     (some-> (first candles) :currency name)
+                     "EUR")
+        playlist (ss/build-playlist {:current-inst     (:selected-inst st)
+                                     :current-isin     (views/selected-isin st)
+                                     :current-mic      (:selected-mic st)
+                                     :current-currency act-ccy
+                                     :current-candles  candles
+                                     :fast-win         (long (:fast-win st))
+                                     :slow-win         (long (:slow-win st))})
+        prior-fs (boolean (fullscreen?))
+        now      (double (elapsed-seconds))]
+    (reset! screensaver-playlist-cache playlist)
+    (set-fullscreen! true)
+    (let [act (long (activity-sequence))]
+      (swap! app-state update :screensaver ss/enter now prior-fs act))))
 
-   :studio/refresh-all
-   (fn [_] (dispatch-all-data!))
+(defn- exit-screensaver! []
+  (let [[next-ss effects] (ss/exit (:screensaver @app-state))]
+    (reset! screensaver-playlist-cache nil)
+    (swap! app-state assoc :screensaver next-ss)
+    (apply-screensaver-effects! effects)))
 
-   :studio/toggle-token-box
-   (fn [_] (swap! app-state update :show-token-box? not))
+;; ---------- Shared Immediate-Mode Render Helpers (`kit.imgui`) ----------
 
-   :studio/toggle-theme
-   (fn [_]
-     (let [next-dark (not (:dark? @app-state))]
-       (apply-theme! next-dark)
-       (swap! app-state assoc :dark? next-dark)))
+(defn- render-warnings-banner! [warnings]
+  (each! (fn [{:keys [code msg]}]
+           (ui/badge! (str "WARN: " (name (or code :warning))) [0.85 0.56 0.10])
+           (ui/same-line!)
+           (ui/text-wrapped! (str msg) warn-rgb))
+         warnings))
 
-   :studio/enter-screensaver
-   (fn [_] (enter-screensaver!))
+(defn- render-kpi-row! [id items]
+  (when (seq items)
+    (ui/with-table! id (count items) {}
+      (fn []
+        (ui/table-next-row!)
+        (each! (fn [{:keys [label value]}]
+                 (ui/table-next-column!)
+                 (ui/text! label muted-rgb)
+                 (ui/with-bold-font! #(ui/text! value)))
+               items)))))
 
-   :studio/exit-screensaver
-   (fn [_] (exit-screensaver!))
+;; ---------- Top Bar, Error Modal, Instrument Bar & Tabs ----------
 
-   :studio/set-token
-   (fn [{:keys [value]}] (swap! app-state assoc :token value))
+(defn- render-error-modal! [st]
+  (let [{:keys [title entries list-h]} (views/project-error-modal st)]
+    (ui/with-popup-modal! title
+      (fn []
+        (if (empty? entries)
+          (ui/text! "No active network errors.")
+          (do
+            (ui/text-wrapped! "One or more Sparcero API requests failed. Request URLs below exclude API tokens."
+                              muted-rgb)
+            (ui/dummy! 0.0 4.0)
+            (ui/with-child! "net-err-list" {:w 640.0 :h list-h :border? true :scroll? true}
+              (fn []
+                (loop [rem entries idx 0]
+                  (when (seq rem)
+                    (let [{:keys [header error-line endpoint retry-after hint]} (first rem)]
+                      (when (pos? idx) (ui/separator!))
+                      (ui/with-bold-font! #(ui/text! header danger-rgb))
+                      (ui/text-wrapped! error-line danger-rgb)
+                      (when endpoint (ui/text-wrapped! endpoint muted-rgb))
+                      (when retry-after (ui/text! retry-after [0.72 0.46 0.14]))
+                      (when hint (ui/text-wrapped! hint [0.20 0.46 0.68])))
+                    (recur (rest rem) (inc idx))))))))
+        (ui/dummy! 0.0 4.0)
+        (ui/text! "Tip: launch with KIT_DEBUG=1 or PLUMBLINE_DEBUG=1 for milestones, state notices, and UI breadcrumbs."
+                  muted-rgb)
+        (ui/separator!)
+        (when (ui/primary-button! "Retry All" {:width 110.0})
+          (dispatch-all-data!)
+          (ui/close-current-popup!))
+        (ui/same-line!)
+        (when (ui/button! "Dismiss Errors" {:width 130.0})
+          (let [tx-atm (atom (:tx @app-state))]
+            (tx/clear-errors! tx-atm cache-dir)
+            (swap! app-state assoc :tx @tx-atm))
+          (ui/close-current-popup!))
+        (ui/same-line!)
+        (when (ui/button! "Close" {:width 90.0})
+          (ui/close-current-popup!))))))
 
-   :studio/apply-token
-   (fn [_] (dispatch-all-data!))
+(defn- render-studio-header! [st]
+  (let [{:keys [badge-info error-tooltip dark? show-token-box? token
+                token-btn-label theme-btn-label telemetry-str]}
+        (surf/top-bar-model st)
+        {:keys [inst-input inst-input-err preset-cur base-cur]}
+        (surf/instrument-bar-model st)]
+    ;; Top status bar
+    (ui/with-bold-font! #(ui/text! "PLUMBLINE STUDIO"))
+    (ui/same-line!)
+    (ui/dummy! 8.0 1.0)
+    (ui/same-line!)
+    (cond
+      (= :error (:kind badge-info))
+      (do
+        (when (ui/button! (:label badge-info) {:color danger-rgb})
+          (ui/open-popup! views/error-modal-title))
+        (when error-tooltip (ui/tooltip! error-tooltip)))
 
-   :studio/edit-instrument
-   (fn [{:keys [value]}] (submit-instrument-selection! value))
+      (:urgent? badge-info)
+      (do
+        (ui/badge! (:label badge-info) danger-rgb)
+        (when error-tooltip (ui/tooltip! error-tooltip)))
 
-   :studio/submit-instrument
-   (fn [_] (submit-instrument-selection! (:inst-input @app-state)))
+      :else
+      (do
+        (ui/badge! (:label badge-info) (if dark? [0.24 0.28 0.34] [0.82 0.84 0.87]))
+        (when (= :sample (:kind badge-info))
+          (ui/tooltip! "Running on offline sample fixtures. Set SPARCERO_API_TOKEN or click API Token for live data."))))
+    (ui/same-line!)
+    (ui/text! telemetry-str muted-rgb)
+    (ui/same-line!)
+    (ui/dummy! 12.0 1.0)
+    (ui/same-line!)
+    (when (ui/button! "Refresh")
+      (dispatch-all-data!))
+    (ui/same-line!)
+    (when (ui/button! token-btn-label)
+      (swap! app-state update :show-token-box? not))
+    (ui/same-line!)
+    (when (ui/button! theme-btn-label)
+      (let [next-dark (not (:dark? @app-state))]
+        (apply-theme! next-dark)
+        (swap! app-state assoc :dark? next-dark)))
+    (ui/same-line!)
+    (when (ui/button! "Screensaver")
+      (enter-screensaver!))
 
-   :studio/select-preset
-   (fn [{:keys [value]}] (submit-instrument-selection! value))
+    (render-error-modal! st)
 
-   :studio/select-base-ccy
-   (fn [{:keys [value]}] (swap! app-state assoc :base-ccy value))
+    (when show-token-box?
+      (when-some [v (ui/text-input! "SPARCERO_API_TOKEN (in-memory only)" token
+                                    {:width 320.0 :commit-on-deactivate? true})]
+        (swap! app-state assoc :token v))
+      (ui/same-line!)
+      (when (ui/primary-button! "Apply & Fetch")
+        (dispatch-all-data!)))
+    (ui/separator!)
 
-   :studio/select-venue
-   (fn [{:keys [value]}]
-     (let [tape-tab? (= :tape (:active-tab @app-state))]
-       (swap! app-state assoc
-              :selected-mic       value
-              :currency-mode      [:auto-dominant]
-              :tape-segment       "ALL"
-              :tape-currency-mode [:auto-dominant]
-              :tape-focus-idx     nil
-              :tape-scroll-to-idx nil
-              :tape-status-msg    "")
-       (dispatch-candles-only!)
-       (when tape-tab?
-         (dispatch-trades-only!))))
+    ;; Persistent Instrument bar
+    (when-some [v (ui/text-input! "Instrument" inst-input
+                                  {:width 190.0 :commit-on-deactivate? true})]
+      (submit-instrument-selection! v))
+    (ui/same-line!)
+    (when (ui/primary-button! "Go")
+      (submit-instrument-selection! (:inst-input @app-state)))
+    (ui/same-line!)
+    (when-some [v (ui/combo! "Presets" preset-cur surf/preset-instruments {:width 165.0})]
+      (submit-instrument-selection! v))
+    (ui/same-line!)
+    (when-some [v (ui/combo! "Base CCY" base-cur surf/ccy-options {:width 86.0})]
+      (swap! app-state assoc :base-ccy v))
+    (when inst-input-err
+      (ui/text! (str "Invalid ISIN: " inst-input-err) danger-rgb))
 
-   :studio/select-currency
-   (fn [{:keys [value]}]
-     (swap! app-state assoc :currency-mode (surf/label->currency-mode value))
-     (dispatch-candles-only!))
+    ;; Navigation tabs (kit.imgui/nav-tabs!)
+    (when-let [tab (ui/nav-tabs! "main-tabs" surf/main-nav-tabs (:active-tab st)
+                                 {:sync-id (:sync-tab st)})]
+      (swap! app-state assoc :active-tab tab))
+    (when (:sync-tab st)
+      (swap! app-state assoc :sync-tab nil))))
 
-   :studio/select-interval
-   (fn [{:keys [value]}]
-     (swap! app-state assoc :interval value)
-     (dispatch-candles-only!))
+;; ---------- Tab 1: Multi-Venue & ISIN Explorer ----------
 
-   :studio/select-range
-   (fn [{:keys [value]}]
-     (swap! app-state assoc :range value)
-     (dispatch-candles-only!))
+(defn- render-explorer-tab! [st data layout]
+  (let [{:keys [warnings header-line base-ccy-str left-w top-h bot-h
+                mifid-rows iex-rows listings-heading listing-rows fx-rows]}
+        (views/project-explorer-tab st data layout)]
+    (render-warnings-banner! warnings)
+    (ui/separator! header-line)
 
-   :studio/toggle
-   (fn [{:keys [key value]}] (swap! app-state assoc key value))
+    (ui/with-child! "eu-venues-pane" {:w left-w :h top-h :scroll? false}
+      (fn []
+        (ui/with-bold-font! #(ui/text! "EU & UK MiFID II Venues (15m delayed)"))
+        (ui/with-table! "mifid-table" 7
+          {:height  (- top-h 28.0)
+           :columns [["MIC" 58.0]
+                     ["ISIN" 122.0]
+                     ["Native" 112.0]
+                     ["Daily %" 74.0]
+                     [(str "In " base-ccy-str) 96.0]
+                     ["FX Date / Src" 135.0]
+                     ["Provenance" 0.0]]}
+          (fn []
+            (each! (fn [{:keys [mic isin native daily-pct converted fx-info provenance]}]
+                     (ui/table-next-row!)
+                     (ui/table-next-column!) (ui/text! mic)
+                     (ui/table-next-column!) (ui/text! isin)
+                     (ui/table-next-column!) (ui/text! native)
+                     (ui/table-next-column!) (ui/text! (:text daily-pct) (:color daily-pct))
+                     (ui/table-next-column!) (ui/text! converted)
+                     (ui/table-next-column!) (ui/text! fx-info)
+                     (ui/table-next-column!) (ui/text! provenance))
+                   mifid-rows)))))
+    (ui/same-line!)
+    (ui/with-child! "us-iex-pane" {:w 0.0 :h top-h :scroll? false}
+      (fn []
+        (ui/with-bold-font! #(ui/text! "US Equities (IEX 15m delayed)"))
+        (ui/with-table! "iex-table" 5
+          {:height  (- top-h 28.0)
+           :columns [["Ticker" 58.0]
+                     ["Mid" 68.0]
+                     ["Bid / Ask" 115.0]
+                     ["Daily %" 68.0]
+                     ["Sess" 0.0]]}
+          (fn []
+            (each! (fn [{:keys [symbol mid bid-ask daily-pct session]}]
+                     (ui/table-next-row!)
+                     (ui/table-next-column!) (ui/text! symbol)
+                     (ui/table-next-column!) (ui/text! mid)
+                     (ui/table-next-column!) (ui/text! bid-ask)
+                     (ui/table-next-column!) (ui/text! (:text daily-pct) (:color daily-pct))
+                     (ui/table-next-column!) (ui/text! session))
+                   iex-rows)))))
 
-   :studio/select-tape-segment
-   (fn [{:keys [value]}]
-     (swap! app-state assoc :tape-segment value :tape-focus-idx nil :tape-scroll-to-idx nil))
+    (ui/with-child! "isin-listings-pane" {:w left-w :h bot-h :scroll? false}
+      (fn []
+        (ui/with-bold-font! #(ui/text! listings-heading))
+        (ui/with-table! "listings-table" 5
+          {:height  (- bot-h 28.0)
+           :columns [["MIC" 70.0]
+                     ["Ticker" 90.0]
+                     ["Currency" 85.0]
+                     ["Origin" 110.0]
+                     ["Composite / Share-Class FIGI" 0.0]]}
+          (fn []
+            (each! (fn [{:keys [mic ticker currency origin figis]}]
+                     (ui/table-next-row!)
+                     (ui/table-next-column!) (ui/text! mic)
+                     (ui/table-next-column!) (ui/text! ticker)
+                     (ui/table-next-column!) (ui/text! currency)
+                     (ui/table-next-column!) (ui/text! origin)
+                     (ui/table-next-column!) (ui/text! figis))
+                   listing-rows)))))
+    (ui/same-line!)
+    (ui/with-child! "fx-rates-pane" {:w 0.0 :h bot-h :scroll? false}
+      (fn []
+        (ui/with-bold-font! #(ui/text! "Central-Bank FX Rates (Base EUR)"))
+        (ui/with-table! "fx-table" 4
+          {:height  (- bot-h 28.0)
+           :columns [["Pair" 85.0]
+                     ["Rate" 85.0]
+                     ["As-Of" 100.0]
+                     ["Source" 0.0]]}
+          (fn []
+            (each! (fn [{:keys [pair rate as-of source]}]
+                     (ui/table-next-row!)
+                     (ui/table-next-column!) (ui/text! pair)
+                     (ui/table-next-column!) (ui/text! rate)
+                     (ui/table-next-column!) (ui/text! as-of)
+                     (ui/table-next-column!) (ui/text! source))
+                   fx-rows)))))))
 
-   :studio/select-tape-currency
-   (fn [{:keys [value]}]
-     (swap! app-state assoc
-            :tape-currency-mode (surf/label->currency-mode value)
-            :tape-segment       "ALL"
-            :tape-focus-idx     nil
-            :tape-scroll-to-idx nil
-            :tape-status-msg    "")
-     (dispatch-trades-only!))
+;; ---------- Tab 2: Trade & Candle Charts ----------
 
-   :studio/set-tape-min-size
-   (fn [{:keys [value]}]
-     (swap! app-state assoc :tape-min-size value :tape-focus-idx nil :tape-scroll-to-idx nil))
+(defn- render-charts-tab! [st data layout]
+  (let [{:keys [toolbar status-line warnings plot-title price-h vol-h bar-w
+                log-x? show-candles? show-sma? show-vwap? show-trades? has-trades?]}
+        (views/project-charts-tab st data layout)]
+    (when-some [v (ui/combo! "Venue" (:mic-cur toolbar) (:venues toolbar) {:width 74.0})]
+      (select-venue! v))
+    (ui/same-line!)
+    (when-some [v (ui/combo! "Currency" (:ccy-cur toolbar) (:ccys toolbar) {:width 74.0})]
+      (swap! app-state assoc :currency-mode (surf/label->currency-mode v))
+      (dispatch-candles-only!))
+    (ui/same-line!)
+    (when-some [v (ui/combo! "Interval" (:interval-cur toolbar) surf/interval-options {:width 68.0})]
+      (swap! app-state assoc :interval v)
+      (dispatch-candles-only!))
+    (ui/same-line!)
+    (when-some [v (ui/combo! "Range" (:range-cur toolbar) surf/range-options {:width 68.0})]
+      (swap! app-state assoc :range v)
+      (dispatch-candles-only!))
+    (ui/same-line!)
+    (when-some [v (ui/toggle! "Candles" (:show-candles? toolbar))]
+      (swap! app-state assoc :show-candles? v))
+    (ui/same-line!)
+    (when-some [v (ui/toggle! "SMA" (:show-sma? toolbar))]
+      (swap! app-state assoc :show-sma? v))
+    (ui/same-line!)
+    (when-some [v (ui/toggle! "VWAP" (:show-vwap? toolbar))]
+      (swap! app-state assoc :show-vwap? v))
+    (ui/same-line!)
+    (when-some [v (ui/toggle! "Trade Tape" (:show-trades? toolbar))]
+      (swap! app-state assoc :show-trades? v))
+    (ui/same-line!)
+    (when-some [v (ui/toggle! "Log-X" (:log-x? toolbar))]
+      (swap! app-state assoc :log-x? v))
 
-   :studio/tape-next-block
-   (fn [_]
-     (let [cur @app-state
-           tp  (current-trade-tape cur)
-           {:keys [filtered]} (cached-tape-view tp (:tape-segment cur) (:tape-min-size cur))]
-       (when-let [idx (tape/next-block-index filtered (:tape-focus-idx cur) 50000.0)]
-         (swap! app-state assoc :tape-focus-idx idx :tape-scroll-to-idx idx))))
+    (ui/text! status-line muted-rgb)
+    (render-warnings-banner! warnings)
 
-   :studio/clear-tape-scroll
-   (fn [_] (swap! app-state assoc :tape-scroll-to-idx nil))
+    (when (begin-plot-axes plot-title -1.0 (double price-h) "UTC Time" "Price" (not log-x?) (boolean log-x?))
+      (if show-candles?
+        (plot-ohlc-candles "price" "OHLC" 0.35
+                           0.16 0.64 0.36 1.0
+                           0.80 0.24 0.24 1.0)
+        (plot-named-line "close" "Close" 0.16 0.42 0.68 2.0))
+      (when show-sma?
+        (plot-named-line "sma-fast" "SMA Fast" 0.90 0.55 0.12 1.6)
+        (plot-named-line "sma-slow" "SMA Slow" 0.52 0.32 0.78 1.6))
+      (when show-vwap?
+        (plot-named-line "vwap" "VWAP" 0.12 0.62 0.62 1.8))
+      (when (and show-trades? has-trades?)
+        (plot-named-scatter "tape" "MiFID Trades" 3.2 0.92 0.68 0.10 0.85))
+      (end-plot))
+    (when (begin-plot-axes "Volume" -1.0 (double vol-h) "UTC Time" "Shares" (not log-x?) (boolean log-x?))
+      (plot-named-bars "vol" "Volume" (double bar-w) 0.28 0.52 0.76 0.65)
+      (end-plot))))
 
-   :studio/export-tape-csv
-   (fn [_]
-     (let [st    @app-state
-           tp    (current-trade-tape st)
-           {:keys [filtered]} (cached-tape-view tp (:tape-segment st) (:tape-min-size st))
-           total (count filtered)
-           isin  (views/selected-isin st)
-           mic   (:selected-mic st)
-           path  (str "results/tape-" isin "-" mic ".csv")
-           csv-r (export/export-rows :csv :transactions filtered)]
-       (if (r/ok? csv-r)
-         (let [wr (cache/write-text-file! path (second csv-r))]
-           (if (r/ok? wr)
-             (swap! app-state assoc :tape-status-msg (str "Exported " total " prints to " path))
-             (swap! app-state assoc :tape-status-msg (str "Export failed: " (get-in wr [1 :msg])))))
-         (swap! app-state assoc :tape-status-msg (str "Export failed: " (get-in csv-r [1 :msg]))))))
+;; ---------- Tab 3: Microsecond Transaction Tape ----------
 
-   :studio/select-strategy
-   (fn [{:keys [value]}] (swap! app-state assoc :strategy value))
+(defn- render-tape-tab! [st data layout]
+  (let [{:keys [toolbar warnings kpi-items total filtered table-h
+                focus-idx scroll-to info-line status-msg empty-msg]}
+        (views/project-tape-tab st data layout)
+        includes (when (and (some? focus-idx) (< (long focus-idx) total)) [focus-idx])]
+    (when-some [v (ui/combo! "Venue" (:mic-cur toolbar) (:venues toolbar) {:width 76.0})]
+      (select-venue! v))
+    (ui/same-line!)
+    (when-some [v (ui/combo! "Segment" (:seg-cur toolbar) (:segments toolbar) {:width 76.0})]
+      (swap! app-state assoc :tape-segment v :tape-focus-idx nil :tape-scroll-to-idx nil))
+    (ui/same-line!)
+    (when-some [v (ui/combo! "Currency" (:ccy-cur toolbar) (:ccys toolbar) {:width 72.0})]
+      (swap! app-state assoc
+             :tape-currency-mode (surf/label->currency-mode v)
+             :tape-segment       "ALL"
+             :tape-focus-idx     nil
+             :tape-scroll-to-idx nil
+             :tape-status-msg    "")
+      (dispatch-trades-only!))
+    (ui/same-line!)
+    (when-some [v (ui/slider! "Min Size" (:min-size toolbar) 0.0 1000.0 {:width 120.0})]
+      (swap! app-state assoc :tape-min-size v :tape-focus-idx nil :tape-scroll-to-idx nil))
+    (ui/same-line!)
+    (when (ui/button! "Next Block (>= 50k)" {:disabled (:next-block-disabled toolbar)})
+      (let [cur @app-state
+            tp  (current-trade-tape cur)
+            {:keys [filtered]} (cached-tape-view tp (:tape-segment cur) (:tape-min-size cur))]
+        (when-let [idx (tape/next-block-index filtered (:tape-focus-idx cur) 50000.0)]
+          (swap! app-state assoc :tape-focus-idx idx :tape-scroll-to-idx idx))))
+    (ui/same-line!)
+    (when (ui/button! "Export Tape CSV" {:disabled (:export-csv-disabled toolbar)})
+      (export-tape-csv!))
 
-   :studio/select-fill-timing
-   (fn [{:keys [value]}] (swap! app-state assoc :fill-timing (surf/label->fill-timing value)))
+    (render-warnings-banner! warnings)
+    (render-kpi-row! "tape-kpi-strip" kpi-items)
+    (ui/separator!)
 
-   :studio/set-param
-   (fn [{:keys [key value]}] (swap! app-state assoc key value))
+    (ui/text! info-line muted-rgb)
+    (when (seq status-msg)
+      (ui/same-line!)
+      (ui/text! (str "  |  " status-msg) [0.16 0.56 0.30]))
 
-   :studio/set-risk
-   (fn [{:keys [key value]}] (swap! app-state assoc key value))
+    (if (zero? total)
+      (ui/text-wrapped! empty-msg muted-rgb)
+      (ui/with-table! "mifid-tape-table" 7
+        {:height      table-h
+         :freeze-cols 0
+         :freeze-rows 1
+         :columns     [["UTC Time (us)" 135.0]
+                       ["Price" 110.0]
+                       ["Size" 82.0]
+                       ["Notional" 110.0]
+                       ["Seg MIC" 72.0]
+                       ["SID" 48.0]
+                       ["Trade ID" 0.0]]}
+        (fn []
+          (ui/with-list-clipper!
+            {:count           total
+             :row-height      (text-line-height-with-spacing)
+             :include-indices includes}
+            (fn [i]
+              (let [tr   (nth filtered i)
+                    px   (double (get-in tr [:price :amount]))
+                    ccy  (name (get-in tr [:price :currency]))
+                    sz   (double (:size tr))
+                    ntl  (* px sz)
+                    seg  (name (or (:segment-mic tr) (:mic tr)))
+                    foc? (and (some? focus-idx) (= i (long focus-idx)))]
+                (ui/table-next-row!)
+                (when (and (some? scroll-to) (= i (long scroll-to)))
+                  (set-scroll-here-y! 0.35)
+                  (swap! app-state assoc :tape-scroll-to-idx nil))
+                (ui/table-next-column!) (ui/text! (m/epoch-sec->hms-us (:t-sec tr))
+                                                  (when foc? [0.14 0.52 0.78]))
+                (ui/table-next-column!) (ui/text! (format "{:.4f} {}" px ccy))
+                (ui/table-next-column!) (ui/text! (format "{:.0f}" sz))
+                (ui/table-next-column!) (ui/text! (format "{:.2f}" ntl)
+                                                  (when (>= ntl 50000.0) warn-rgb))
+                (ui/table-next-column!) (ui/text! seg)
+                (ui/table-next-column!) (ui/text! (or (:sid tr) "-"))
+                (ui/table-next-column!) (ui/text! (or (:trade-id tr) "-"))))))))))
 
-   :studio/set-local-path
-   (fn [{:keys [value]}] (swap! app-state assoc :local-file-path value :local-file-errors nil))
+;; ---------- Tab 4: Backtesting & Simulation Workbench ----------
 
-   :studio/load-local-file
-   (fn [_] (load-local-file! (:local-file-path @app-state)))
+(defn- render-pipeline-graph! [st bt-res]
+  (let [selected-mic (:selected-mic st)
+        interval     (:interval st)
+        rng          (:range st)
+        base-ccy     (:base-ccy st)
+        fx-hedged?   (boolean (:fx-hedged? st))
+        strategy     (:strategy st)
+        fill-timing  (:fill-timing st)
+        fee-bps      (:fee-bps st)
+        trade-count  (or (get-in bt-res [:kpis :trade-count]) 0)]
+    (nodes-begin)
+    (node-title-color 0.20 0.44 0.68)
+    (node-begin 1 "1. Data Source" 20.0 20.0)
+    (ui/text! (str selected-mic " " interval " " rng))
+    (node-output 11 "candles")
+    (node-end)
+    (node-title-color-pop)
 
-   :studio/use-live-data
-   (fn [_]
-     (swap! app-state assoc
-            :data-source       :live
-            :local-file-errors nil
-            :bt-cache-key      nil
-            :status-msg        "Switched back to live/sample venue candles"))
+    (node-title-color 0.24 0.54 0.42)
+    (node-begin 2 "2. FX Normalizer" 210.0 20.0)
+    (node-input 21 "in")
+    (ui/text! (str "Base: " base-ccy (if fx-hedged? " (Hedged)" " (Spot)")))
+    (node-output 22 "norm")
+    (node-end)
+    (node-title-color-pop)
 
-   :studio/save-result-edn
-   (fn [_]
-     (let [st     @app-state
-           bt-res (:bt-result st)]
-       (when bt-res
-         (let [path (str "results/studio-" (:strategy st) "-" (long (tx/now-epoch-sec)) ".edn")]
-           (cache/write-edn-file! path
-                                  {:schema/version    1
-                                   :risk              (:risk bt-res)
-                                   :kpis              (:kpis bt-res)
-                                   :exit-attribution  (:exit-attribution bt-res)
-                                   :excursion-summary (:excursion-summary bt-res)
-                                   :risk-audit        (:risk-audit bt-res)
-                                   :trades            (:trades bt-res)
-                                   :warnings          (:warnings bt-res)
-                                   :curves            {:equity   (:equity-curve bt-res)
-                                                       :drawdown (:drawdown-curve bt-res)}})
-           (swap! app-state assoc
-                  :status-msg  (str "Saved " path)
-                  :saved-files (cache/list-edn-files "results"))))))
+    (node-title-color 0.72 0.46 0.14)
+    (node-begin 3 "3. Signal Gen" 415.0 20.0)
+    (node-input 31 "bars")
+    (ui/text! strategy)
+    (node-output 32 "sig")
+    (node-end)
+    (node-title-color-pop)
 
-   :studio/select-lower-view
-   (fn [{:keys [value]}] (swap! app-state assoc :bt-lower-view value))
+    (node-title-color 0.56 0.30 0.66)
+    (node-begin 4 "4. Risk & Exec" 600.0 20.0)
+    (node-input 41 "sig")
+    (ui/text! (format "{} {:.0f}bps" (name fill-timing) (double fee-bps)))
+    (node-output 42 "fills")
+    (node-end)
+    (node-title-color-pop)
 
-   :studio/select-trade-filter
-   (fn [{:keys [value]}] (swap! app-state assoc :bt-trade-filter value))
+    (node-title-color 0.22 0.48 0.32)
+    (node-begin 5 "5. KPIs" 775.0 20.0)
+    (node-input 51 "fills")
+    (ui/text! (str "Trades: " trade-count))
+    (node-end)
+    (node-title-color-pop)
 
-   :studio/inspect-trade
-   (fn [{:keys [trade-idx]}]
-     (swap! app-state assoc
-            :bt-leak-filter        "All"
-            :bt-selected-trade-idx (long trade-idx)
-            :bt-lower-view         "Trade Replay"))
+    (node-link 101 11 21)
+    (node-link 102 22 31)
+    (node-link 103 32 41)
+    (node-link 104 42 51)
+    (nodes-end)))
 
-   :studio/select-excursion-subview
-   (fn [{:keys [value]}] (swap! app-state assoc :bt-excursion-subview value))
+(defn- render-risk-drawer! [risk]
+  (ui/separator! "Risk Core (O6)")
+  (ui/text-wrapped! (:summary-pill risk) info-rgb)
+  (when-some [v (ui/toggle! "Risk Core" (:open? risk))]
+    (swap! app-state assoc :risk-drawer-open? v))
+  (when (:open? risk)
+    (when-some [v (ui/combo! "Stop" (:stop-kind risk) surf/stop-kind-options {:width 155.0})]
+      (swap! app-state assoc :risk-stop-kind v))
+    (when (:stop-on? risk)
+      (when-some [v (ui/combo! "Stop Eval" (:eval-cur risk) surf/stop-eval-options {:width 155.0})]
+        (swap! app-state assoc :risk-eval-mode v)))
+    (when-some [v (ui/combo! "Sizing" (:sizing-kind risk) surf/sizing-kind-options {:width 155.0})]
+      (swap! app-state assoc :risk-sizing-kind v))
+    (when-some [v (ui/combo! "EOD Flat" (:eod-cur risk) surf/eod-flat-options {:width 155.0})]
+      (swap! app-state assoc :risk-eod-flat v))
+    (when (:stop-needs-val? risk)
+      (when-some [v (ui/slider! (:stop-val-label risk) (:stop-val risk)
+                                (:stop-val-lo risk) (:stop-val-hi risk))]
+        (swap! app-state assoc :risk-stop-val v)))
+    (when (:risk-r? risk)
+      (when-some [v (ui/slider! "Risk % Eq" (:risk-pct risk) 0.1 10.0)]
+        (swap! app-state assoc :risk-pct v))
+      (when-some [v (ui/slider! "Max Notl %" (:max-notional-pct risk) 5.0 100.0)]
+        (swap! app-state assoc :risk-max-notional-pct v)))
+    (when (:show-phantom-atr? risk)
+      (when-some [v (ui/slider! "Phantom ATR x" (:phantom-atr risk) 0.5 6.0)]
+        (swap! app-state assoc :risk-phantom-atr v)))
+    (when (:has-1r? risk)
+      (when-some [v (ui/slider! "Target R (0=Off)" (:target-r risk) 0.0 10.0)]
+        (swap! app-state assoc :risk-target-r v)))
+    (when-some [v (ui/slider! "Max Hold (0=Off)" (:max-hold-bars risk) 0.0 120.0)]
+      (swap! app-state assoc :risk-max-hold-bars v))
+    (when-some [v (ui/slider! "ATR Win" (:atr-win risk) 2.0 50.0)]
+      (swap! app-state assoc :risk-atr-win v))
+    (when-let [rerr (:risk-err risk)]
+      (ui/text-wrapped! (str "Risk error: " rerr) danger-rgb))))
 
-   :studio/set-mae-sweep-k
-   (fn [{:keys [value]}] (swap! app-state assoc :bt-mae-sweep-k value :bt-verified-stop nil))
+(defn- render-exit-audit! [bt-res lower-h]
+  (let [{:keys [summary-line table-h rows]} (views/project-exit-audit bt-res lower-h)]
+    (ui/text! summary-line muted-rgb)
+    (if (empty? rows)
+      (ui/text-wrapped! "No closed trades yet to attribute by exit reason." muted-rgb)
+      (ui/with-table! "exit-audit-table" 6
+        {:height  table-h
+         :columns [["Exit Reason" 120.0]
+                   ["Trades" 65.0]
+                   ["% All" 70.0]
+                   ["Avg R" 80.0]
+                   ["Total R" 85.0]
+                   ["Gap Drag R" 0.0]]}
+        (fn []
+          (each! (fn [{:keys [reason trades pct-all avg-r total-r gap-drag-r]}]
+                   (ui/table-next-row!)
+                   (ui/table-next-column!) (ui/text! reason)
+                   (ui/table-next-column!) (ui/text! trades)
+                   (ui/table-next-column!) (ui/text! pct-all)
+                   (ui/table-next-column!) (ui/text! avg-r)
+                   (ui/table-next-column!) (ui/text! total-r)
+                   (ui/table-next-column!) (ui/text! gap-drag-r))
+                 rows))))))
 
-   :studio/verify-stop
-   (fn [_] (run-verify-stop! @app-state))
-
-   :studio/select-leak-filter
-   (fn [{:keys [value]}] (swap! app-state assoc :bt-leak-filter value :bt-selected-trade-idx 0))
-
-   :studio/replay-prev
-   (fn [_] (step-replay-trade! -1))
-
-   :studio/replay-next
-   (fn [_] (step-replay-trade! 1))
-
-   :studio/set-replay-pad
-   (fn [{:keys [value]}] (swap! app-state assoc :bt-replay-pad value))
-
-   :studio/select-o8-subview
-   (fn [{:keys [value]}] (swap! app-state assoc :bt-o8-subview value))
-
-   :studio/set-o8
-   (fn [{:keys [key value]}] (swap! app-state assoc key value))
-
-   :studio/run-wfa
-   (fn [_] (run-o8-wfa! @app-state))
-
-   :studio/run-mc
-   (fn [_] (run-o8-mc! @app-state))
-
-   :studio/run-plateau
-   (fn [_] (run-o8-plateau! @app-state))
-
-   :studio/set-o9-col
-   (fn [{:keys [value]}]
-     (swap! app-state assoc
-            :o9-crunch-col      value
-            :o9-filter-mode     nil
-            :o9-filter-preview  nil
-            :o9-verified-filter nil
-            :o9-err             nil))
-
-   :studio/set-o9-buckets
-   (fn [{:keys [value]}]
-     (swap! app-state assoc
-            :o9-crunch-buckets  value
-            :o9-filter-mode     nil
-            :o9-filter-preview  nil
-            :o9-verified-filter nil
-            :o9-err             nil))
-
-   :studio/o9-stage-filter
-   (fn [{:keys [mode]}] (stage-o9-filter! mode))
-
-   :studio/o9-verify-filter
-   (fn [_] (verify-o9-filter!))
-
-   :studio/o9-clear-filter
-   (fn [_]
-     (swap! app-state assoc
-            :o9-filter-mode     nil
-            :o9-filter-preview  nil
-            :o9-verified-filter nil
-            :o9-err             nil))})
-
-(defn emit!
-  "Single central command router for all `kit.ui-components/render!` events."
-  [ev]
-  (when (map? ev)
-    (if (= :view (:cmd ev))
-      (when-let [v (:view ev)]
-        (swap! app-state assoc :active-tab v))
-      (let [cmd (if (map? (:cmd ev))
-                  (assoc (:cmd ev) :value (:value ev))
-                  ev)]
-        (when-let [f (get cmd-handlers (:type cmd))]
-          (f cmd))))))
-
-;; ---------- Domain ImPlot / Clipped Table / Layout Handlers (`app-handlers`) ----------
-
-(defn- fmt-r-cell [v]
-  (if (number? v) (format "{:+.2f}R" (double v)) "-"))
-
-(defn- render-row-surface! [attrs children ctx]
-  (when-let [s (first children)]
-    (let [errs (facade/check-surface s)]
-      (if (seq errs)
-        (each! ui/invalid-badge! errs)
-        (let [order (:order attrs)
-              descs (if (seq order)
-                      (vec (keep #(surf/control-by-id s %) order))
-                      (let [p  (:primary s)
-                            cs (vec (:controls s []))]
-                        (if p (into [p] cs) cs)))]
-          (loop [rem descs]
-            (when (seq rem)
-              (ui/render-node! ctx (first rem))
-              (when (next rem) (same-line))
-              (recur (rest rem)))))))))
-
-(defn- render-data-table! [attrs children ctx]
-  (let [{:keys [id height cols]} attrs]
-    (when (begin-table-ex id (int (count cols)) (double height))
-      (try
-        (each! (fn [[c-lbl c-w]] (table-setup-col c-lbl (double c-w))) cols)
-        (table-headers-row)
-        (each! (fn [row]
-                 (let [[_row-attrs cells] (tree/split-attrs row)]
-                   (table-next-row)
-                   (each! (fn [cell]
-                            (table-next-col)
-                            (ui/render-node! ctx cell))
-                          cells)))
-               (tree/flatten-nodes children))
-        (finally (end-table))))))
-
-(defn- render-clipped-tape! [{:keys [filtered height focus-idx scroll-to]} _children ctx]
-  (let [total    (count filtered)
-        includes (when (and (some? focus-idx) (< (long focus-idx) total)) [focus-idx])
-        emit-fn  (:emit! ctx)]
-    (when (begin-table-ex "mifid-tape-table" 7 (double height))
-      (try
-        (ui/table-setup-scroll-freeze! 0 1)
-        (table-setup-col "UTC Time (us)" 135.0)
-        (table-setup-col "Price" 110.0)
-        (table-setup-col "Size" 82.0)
-        (table-setup-col "Notional" 110.0)
-        (table-setup-col "Seg MIC" 72.0)
-        (table-setup-col "SID" 48.0)
-        (table-setup-col "Trade ID" 0.0)
-        (table-headers-row)
+(defn- render-trade-log! [st controls bt-res lower-h]
+  (let [{:keys [shown closed-idx summary table-h]} (views/project-trade-log st bt-res lower-h)]
+    (when-some [v (ui/combo! "Trade Filter" (:trade-filter-cur controls)
+                             surf/bt-trade-filter-options {:width 120.0})]
+      (swap! app-state assoc :bt-trade-filter v))
+    (ui/same-line!)
+    (ui/text! summary muted-rgb)
+    (ui/with-table! "trade-ledger" 10
+      {:height      table-h
+       :freeze-cols 0
+       :freeze-rows 1
+       :columns     [["Time (UTC)" 142.0]
+                     ["Side" 42.0]
+                     ["Reason" 84.0]
+                     ["Qty" 60.0]
+                     ["Fill Px" 68.0]
+                     ["Real R" 60.0]
+                     ["Gap R" 56.0]
+                     ["Notl %" 54.0]
+                     ["Realized PnL" 82.0]
+                     ["Replay" 0.0]]}
+      (fn []
         (ui/with-list-clipper!
-          {:count           total
-           :row-height      (ui/text-line-height-with-spacing)
-           :include-indices includes}
+          {:count      (count shown)
+           :row-height (+ 4.0 (text-line-height-with-spacing))}
           (fn [i]
-            (let [tr   (nth filtered i)
-                  px   (double (get-in tr [:price :amount]))
-                  ccy  (name (get-in tr [:price :currency]))
-                  sz   (double (:size tr))
-                  ntl  (* px sz)
-                  seg  (name (or (:segment-mic tr) (:mic tr)))
-                  foc? (and (some? focus-idx) (= i (long focus-idx)))]
-              (table-next-row)
-              (when (and (some? scroll-to) (= i (long scroll-to)))
-                (ui/set-scroll-here-y! 0.35)
-                (when emit-fn (emit-fn {:type :studio/clear-tape-scroll})))
-              (table-next-col) (if foc?
-                                 (text-colored 0.14 0.52 0.78 (m/epoch-sec->hms-us (:t-sec tr)))
-                                 (text (m/epoch-sec->hms-us (:t-sec tr))))
-              (table-next-col) (text (format "{:.4f} {}" px ccy))
-              (table-next-col) (text (format "{:.0f}" sz))
-              (table-next-col) (if (>= ntl 50000.0)
-                                 (text-colored 0.72 0.44 0.08 (format "{:.2f}" ntl))
-                                 (text (format "{:.2f}" ntl)))
-              (table-next-col) (text seg)
-              (table-next-col) (text (or (:sid tr) "-"))
-              (table-next-col) (text (or (:trade-id tr) "-")))))
-        (finally (end-table))))))
+            (let [tr   (nth shown i)
+                  cidx (when (some? (:pnl tr)) (get closed-idx (:t-sec tr)))]
+              (ui/table-next-row!)
+              (ui/table-next-column!) (ui/text! (m/epoch-sec->iso-utc (:t-sec tr)))
+              (ui/table-next-column!) (if (= :buy (:side tr))
+                                        (ui/text! "BUY" ok-rgb)
+                                        (ui/text! "SELL" [0.78 0.20 0.20]))
+              (ui/table-next-column!) (ui/text! (if-let [rsn (:exit-reason tr)] (name rsn) "-"))
+              (ui/table-next-column!) (ui/text! (format "{:.2f}" (double (:qty tr))))
+              (ui/table-next-column!) (ui/text! (format "{:.2f}" (double (:price tr))))
+              (ui/table-next-column!) (ui/text! (views/fmt-r-cell (:realized-r tr)))
+              (ui/table-next-column!) (ui/text! (views/fmt-r-cell (:gap-slip-r tr)))
+              (ui/table-next-column!) (ui/text! (if-let [np (:notional-pct tr)] (format "{:.1f}%" (double np)) "-"))
+              (ui/table-next-column!) (if-let [pnl (:pnl tr)]
+                                        (ui/text! (format "{:+.2f}" (double pnl))
+                                                  (if (>= pnl 0.0) ok-rgb [0.78 0.20 0.20]))
+                                        (ui/text! "-"))
+              (ui/table-next-column!) (if (some? cidx)
+                                        (when (ui/button! (str "Inspect #" (inc (long cidx))) {:width 60.0})
+                                          (swap! app-state assoc
+                                                 :bt-leak-filter        "All"
+                                                 :bt-selected-trade-idx (long cidx)
+                                                 :bt-lower-view         "Trade Replay"))
+                                        (ui/text! "-")))))))))
 
-(defn- render-clipped-trade-log! [{:keys [shown closed-idx height]} _children ctx]
-  (when (begin-table-ex "trade-ledger" 10 (double height))
-    (try
-      (ui/table-setup-scroll-freeze! 0 1)
-      (table-setup-col "Time (UTC)" 142.0)
-      (table-setup-col "Side" 42.0)
-      (table-setup-col "Reason" 84.0)
-      (table-setup-col "Qty" 60.0)
-      (table-setup-col "Fill Px" 68.0)
-      (table-setup-col "Real R" 60.0)
-      (table-setup-col "Gap R" 56.0)
-      (table-setup-col "Notl %" 54.0)
-      (table-setup-col "Realized PnL" 82.0)
-      (table-setup-col "Replay" 0.0)
-      (table-headers-row)
-      (ui/with-list-clipper!
-        {:count      (count shown)
-         :row-height (+ 4.0 (ui/text-line-height-with-spacing))}
-        (fn [i]
-          (let [tr   (nth shown i)
-                cidx (when (some? (:pnl tr)) (get closed-idx (:t-sec tr)))]
-            (table-next-row)
-            (table-next-col) (text (m/epoch-sec->iso-utc (:t-sec tr)))
-            (table-next-col) (if (= :buy (:side tr))
-                               (text-colored 0.14 0.56 0.30 "BUY")
-                               (text-colored 0.78 0.20 0.20 "SELL"))
-            (table-next-col) (text (if-let [rsn (:exit-reason tr)] (name rsn) "-"))
-            (table-next-col) (text (format "{:.2f}" (double (:qty tr))))
-            (table-next-col) (text (format "{:.2f}" (double (:price tr))))
-            (table-next-col) (text (fmt-r-cell (:realized-r tr)))
-            (table-next-col) (text (fmt-r-cell (:gap-slip-r tr)))
-            (table-next-col) (text (if-let [np (:notional-pct tr)] (format "{:.1f}%" (double np)) "-"))
-            (table-next-col) (if-let [pnl (:pnl tr)]
-                               (if (>= pnl 0.0)
-                                 (text-colored 0.14 0.56 0.30 (format "{:+.2f}" (double pnl)))
-                                 (text-colored 0.78 0.20 0.20 (format "{:+.2f}" (double pnl))))
-                               (text "-"))
-            (table-next-col) (if (some? cidx)
-                               (ui/render-node! ctx (surf/inspect-trade-descriptor cidx))
-                               (text "-")))))
-      (finally (end-table)))))
+(defn- render-stop-ablation! [abl-res lower-h]
+  (let [{:keys [status msg header-line table-h rows]} (views/project-stop-ablation abl-res lower-h)]
+    (cond
+      (= :waiting status) (ui/text! "Waiting for candle series...")
+      (= :error status)   (ui/text-wrapped! msg danger-rgb)
+      :else
+      (do
+        (ui/text! header-line info-rgb)
+        (ui/with-table! "stop-ablation-table" 8
+          {:height  table-h
+           :columns [["Variant" 135.0]
+                     ["Return" 74.0]
+                     ["Max DD" 74.0]
+                     ["MAR" 60.0]
+                     ["Total R" 74.0]
+                     ["Avg R" 70.0]
+                     ["UW%" 56.0]
+                     ["Gap Stops" 0.0]]}
+          (fn []
+            (each! (fn [{:keys [label ret max-dd mar total-r avg-r uw-pct gap-stop]}]
+                     (ui/table-next-row!)
+                     (ui/table-next-column!) (ui/text! label)
+                     (ui/table-next-column!) (ui/text! ret)
+                     (ui/table-next-column!) (ui/text! max-dd)
+                     (ui/table-next-column!) (ui/text! mar)
+                     (ui/table-next-column!) (ui/text! total-r)
+                     (ui/table-next-column!) (ui/text! avg-r)
+                     (ui/table-next-column!) (ui/text! uw-pct)
+                     (ui/table-next-column!) (ui/text! gap-stop))
+                   rows)))))))
 
-(def ^:private excursion-plot-renderers
-  {"MFE Giveback"
-   (fn [{:keys [height]}]
-     (when (begin-plot-axes "MFE vs. Realized Return (ATR) — y=x 100% Capture" -1.0 (double height) "MFE (ATR)" "Gross PnL (ATR)" false false)
-       (plot-named-segments "o7-mfe-diag"  "100% Capture (y=x)" 0.50 0.54 0.60 1.4)
-       (plot-named-scatter  "o7-mfe-win"   "Winners"            5.0 0.14 0.62 0.32 0.90)
-       (plot-named-scatter  "o7-mfe-other" "Losers"             4.5 0.78 0.22 0.22 0.85)
-       (plot-named-scatter  "o7-mfe-rt"    "Round-Trippers"     6.5 0.90 0.58 0.10 0.95)
-       (end-plot)))
+(defn- render-excursion-sweep! [st controls bt-res o7 lower-h]
+  (let [vm (views/project-excursion-sweep st bt-res o7 lower-h)]
+    (if (:waiting? vm)
+      (ui/text! "Waiting for candle series...")
+      (let [{:keys [subview k-val p90 active-stop-k plot-h n-badge heat-budget-str verified-str]} vm]
+        (when-some [v (ui/combo! "Sub-View" (:excursion-sv-cur controls)
+                                 surf/bt-excursion-subview-options {:width 125.0})]
+          (swap! app-state assoc :bt-excursion-subview v))
+        (ui/same-line!)
+        (when-some [v (ui/slider! "Sweep k" (:mae-sweep-k controls) 0.25 4.0 {:width 75.0})]
+          (swap! app-state assoc :bt-mae-sweep-k v :bt-verified-stop nil))
+        (ui/same-line!)
+        (when (ui/button! "Verify Stop" {:width 92.0})
+          (run-verify-stop! @app-state))
+        (ui/same-line!)
+        (ui/badge! (:label n-badge) (:color n-badge))
 
-   "Stop Sweep"
-   (fn [{:keys [height k-val]}]
-     (when (begin-plot-axes "Single-Pass MAE Stop-Sweep (Expectancy ATR vs k)" -1.0 (double height) "Stop k (ATR)" "Expectancy (ATR)" false false)
-       (plot-named-line    "o7-sweep-exp" "Projected Exp (ATR)" 0.16 0.52 0.78 2.2)
-       (plot-named-scatter "o7-sweep-ver" "Verified Stateful"   7.0 0.14 0.66 0.30 1.0)
-       (plot-vline 0.50 "Slip Floor 0.5" 0.85 0.24 0.20)
-       (plot-vline (double k-val) (format "k={:.2f}" (double k-val)) 0.85 0.56 0.12)
-       (end-plot)))
+        (ui/text! heat-budget-str [0.30 0.42 0.56])
+        (when verified-str
+          (ui/text! verified-str ok-rgb))
 
-   "E-Ratio"
-   (fn [{:keys [height]}]
-     (when (begin-plot-axes "Uncensored Entry E-Ratio(h) vs. 1.0 Random Baseline" -1.0 (double height) "Horizon h (bars)" "E-Ratio" false false)
-       (plot-named-bars "o7-eratio-bars" "Entry E-Ratio(h)" 0.7 0.16 0.52 0.78 0.85)
-       (plot-named-line "o7-eratio-base" "Random 1.0"       0.80 0.24 0.22 1.6)
-       (end-plot)))})
+        (cond
+          (= "MFE Giveback" subview)
+          (when (begin-plot-axes "MFE vs. Realized Return (ATR) — y=x 100% Capture" -1.0 (double plot-h) "MFE (ATR)" "Gross PnL (ATR)" false false)
+            (plot-named-segments "o7-mfe-diag"  "100% Capture (y=x)" 0.50 0.54 0.60 1.4)
+            (plot-named-scatter  "o7-mfe-win"   "Winners"            5.0 0.14 0.62 0.32 0.90)
+            (plot-named-scatter  "o7-mfe-other" "Losers"             4.5 0.78 0.22 0.22 0.85)
+            (plot-named-scatter  "o7-mfe-rt"    "Round-Trippers"     6.5 0.90 0.58 0.10 0.95)
+            (end-plot))
 
-(defn- render-mae-scatter-plot! [{:keys [height k-val p90 active-stop-k]}]
-  (when (begin-plot-axes "Sweeney Winner/Loser MAE Scatter (ATR)" -1.0 (double height) "MAE (ATR)" "Return (R / ATR)" false false)
-    (plot-named-line    "o7-mae-zero"  "Breakeven"  0.50 0.54 0.60 1.2)
-    (plot-named-scatter "o7-mae-win"   "Winners"    5.0 0.14 0.62 0.32 0.90)
-    (plot-named-scatter "o7-mae-loss"  "Losers"     5.0 0.78 0.22 0.22 0.90)
-    (plot-named-scatter "o7-mae-ambig" "Same-Bar"   6.0 0.88 0.56 0.10 0.95)
-    (plot-vline (double k-val) (format "k={:.2f}" (double k-val)) 0.85 0.56 0.12)
-    (when (and p90 (pos? (double p90)))
-      (plot-vline (double p90) "Win p90 MAE" 0.16 0.52 0.78))
-    (when active-stop-k
-      (plot-vline (double active-stop-k) "Active Stop" 0.78 0.20 0.20))
-    (end-plot)))
+          (= "Stop Sweep" subview)
+          (when (begin-plot-axes "Single-Pass MAE Stop-Sweep (Expectancy ATR vs k)" -1.0 (double plot-h) "Stop k (ATR)" "Expectancy (ATR)" false false)
+            (plot-named-line    "o7-sweep-exp" "Projected Exp (ATR)" 0.16 0.52 0.78 2.2)
+            (plot-named-scatter "o7-sweep-ver" "Verified Stateful"   7.0 0.14 0.66 0.30 1.0)
+            (plot-vline 0.50 "Slip Floor 0.5" 0.85 0.24 0.20)
+            (plot-vline (double k-val) (format "k={:.2f}" (double k-val)) 0.85 0.56 0.12)
+            (end-plot))
 
-(def ^:private validation-plot-renderers
-  {"Walk-Forward"
-   (fn [{:keys [title height base-ccy fold-vlines]}]
-     (when (begin-plot-axes title -1.0 (double height) "UTC Time" base-ccy true false)
-       (plot-named-line "o8-wfa-eq" "Stitched OOS" 0.14 0.60 0.34 2.2)
-       (each! (fn [ft] (plot-vline ft "Fold" 0.60 0.60 0.66)) fold-vlines)
-       (end-plot)))
+          (= "E-Ratio" subview)
+          (when (begin-plot-axes "Uncensored Entry E-Ratio(h) vs. 1.0 Random Baseline" -1.0 (double plot-h) "Horizon h (bars)" "E-Ratio" false false)
+            (plot-named-bars "o7-eratio-bars" "Entry E-Ratio(h)" 0.7 0.16 0.52 0.78 0.85)
+            (plot-named-line "o7-eratio-base" "Random 1.0"       0.80 0.24 0.22 1.6)
+            (end-plot))
 
-   "Monte Carlo"
-   (fn [{:keys [title height dd-p50 dd-p95 dd-p99 dd-limit]}]
-     (when (begin-plot-axes title -1.0 (double height) "Max Drawdown (%)" "Trials" false false)
-       (plot-named-bars "o8-mc-dd" "MC Trials" 0.8 0.22 0.50 0.78 0.82)
-       (when dd-p50   (plot-vline (double dd-p50)   "p50"   0.14 0.60 0.34))
-       (when dd-p95   (plot-vline (double dd-p95)   "p95"   0.88 0.56 0.12))
-       (when dd-p99   (plot-vline (double dd-p99)   "p99"   0.82 0.20 0.20))
-       (when dd-limit (plot-vline (double dd-limit) "Limit" 0.56 0.28 0.70))
-       (end-plot)))
+          :else
+          (when (begin-plot-axes "Sweeney Winner/Loser MAE Scatter (ATR)" -1.0 (double plot-h) "MAE (ATR)" "Return (R / ATR)" false false)
+            (plot-named-line    "o7-mae-zero"  "Breakeven"  0.50 0.54 0.60 1.2)
+            (plot-named-scatter "o7-mae-win"   "Winners"    5.0 0.14 0.62 0.32 0.90)
+            (plot-named-scatter "o7-mae-loss"  "Losers"     5.0 0.78 0.22 0.22 0.90)
+            (plot-named-scatter "o7-mae-ambig" "Same-Bar"   6.0 0.88 0.56 0.10 0.95)
+            (plot-vline (double k-val) (format "k={:.2f}" (double k-val)) 0.85 0.56 0.12)
+            (when (and p90 (pos? (double p90)))
+              (plot-vline (double p90) "Win p90 MAE" 0.16 0.52 0.78))
+            (when active-stop-k
+              (plot-vline (double active-stop-k) "Active Stop" 0.78 0.20 0.20))
+            (end-plot)))))))
 
-   "Plateau Grid"
-   (fn [{:keys [title height median-vline]}]
-     (when (begin-plot-axes title -1.0 (double height) "Ranked Grid Cell" "Return (%)" false false)
-       (plot-named-bars "o8-plat-bars" "Cell Score" 0.7 0.20 0.54 0.76 0.85)
-       (plot-vline (double median-vline) "50th Pct" 0.88 0.56 0.12)
-       (end-plot)))
+(defn- render-trade-replay! [st controls o7 lower-h]
+  (let [vm (views/project-trade-replay st o7 lower-h)]
+    (if (:waiting? vm)
+      (ui/text! "Waiting for candle series...")
+      (do
+        (when-some [v (ui/combo! "Leak Reel" (:leak-filter-cur controls)
+                                 surf/bt-leak-reel-options {:width 125.0})]
+          (swap! app-state assoc :bt-leak-filter v :bt-selected-trade-idx 0))
+        (ui/same-line!)
+        (when (ui/button! "< Prev" {:width 56.0})
+          (step-replay-trade! -1))
+        (ui/same-line!)
+        (when (ui/button! "Next >" {:width 56.0})
+          (step-replay-trade! 1))
+        (ui/same-line!)
+        (when-some [v (ui/slider! "Pad" (:replay-pad controls) 0.0 40.0 {:width 62.0})]
+          (swap! app-state assoc :bt-replay-pad v))
+        (ui/same-line!)
+        (when-some [v (ui/toggle! "Show k ATR" (:replay-show-k? controls))]
+          (swap! app-state assoc :bt-replay-show-k? v))
+        (ui/same-line!)
+        (when (ui/button! "Verify Stop" {:width 86.0})
+          (run-verify-stop! @app-state))
 
-   "Regimes & Stress"
-   (fn [{:keys [title height]}]
-     (when (begin-plot-axes title -1.0 (double height) "Closed Trade #" "Win Rate (%)" false false)
-       (plot-named-bars "o8-reg-wr" "Rolling Win %" 0.7 0.18 0.54 0.74 0.82)
-       (end-plot)))})
+        (if (:empty? vm)
+          (ui/text! (:empty-msg vm) [0.55 0.55 0.58])
+          (let [{:keys [anatomy-str plot-title plot-h k-val show-k? en-t ex-t mae-t mfe-t]} vm]
+            (ui/text! anatomy-str [0.28 0.40 0.52])
+            (when (begin-plot-axes plot-title -1.0 (double plot-h) "UTC Time" "Price" true false)
+              (plot-ohlc-candles "bt-replay" "OHLC" 0.35
+                                 0.14 0.62 0.34 1.0
+                                 0.78 0.22 0.22 1.0)
+              (plot-named-segments "rep-seg-entry"    "Entry"        0.20 0.48 0.80 1.4)
+              (plot-named-segments "rep-seg-stop"     "Stop"         0.82 0.22 0.20 1.6)
+              (plot-named-segments "rep-seg-target"   "Target"       0.14 0.64 0.30 1.6)
+              (plot-named-segments "rep-seg-p90"      "Win p90 Heat" 0.44 0.36 0.78 1.5)
+              (when show-k?
+                (plot-named-segments "rep-seg-k" (format "k={:.2f} ATR" (double k-val)) 0.88 0.56 0.12 1.6))
+              (plot-named-segments "rep-seg-giveback" "Giveback"     0.90 0.45 0.12 2.0)
+              (plot-named-scatter  "rep-entry-pt"     "Entry ▲"      6.5 0.16 0.52 0.86 1.0)
+              (plot-named-scatter  "rep-exit-pt"      "Exit ▼"       6.5 0.78 0.22 0.22 1.0)
+              (plot-named-scatter  "rep-mae-pt"       "MAE ◆"        6.0 0.88 0.18 0.18 1.0)
+              (plot-named-scatter  "rep-mfe-pt"       "MFE ★"        6.5 0.90 0.66 0.08 1.0)
+              (plot-vline (double en-t)  "Entry" 0.16 0.52 0.86)
+              (plot-vline (double ex-t)  "Exit"  0.78 0.22 0.22)
+              (plot-vline (double mae-t) "MAE"   0.85 0.35 0.18)
+              (plot-vline (double mfe-t) "MFE"   0.86 0.64 0.10)
+              (end-plot))))))))
 
-(defn- render-pipeline-graph! [{:keys [selected-mic interval range base-ccy fx-hedged?
-                                       strategy fill-timing fee-bps trade-count]} _ _]
-  (nodes-begin)
-  (node-title-color 0.20 0.44 0.68)
-  (node-begin 1 "1. Data Source" 20.0 20.0)
-  (text (str selected-mic " " interval " " range))
-  (node-output 11 "candles")
-  (node-end)
-  (node-title-color-pop)
+(defn- render-validation! [st controls has-candles? reg lower-h]
+  (let [vm (views/project-o8-validation st has-candles? reg lower-h)]
+    (if (:waiting? vm)
+      (ui/text! "Waiting for candle series...")
+      (let [{:keys [subview error plot-h tbl-h wfa mc plateau regimes]} vm]
+        (when-some [v (ui/combo! "O8 Sub-View" (:o8-subview-cur controls)
+                                 surf/bt-o8-subview-options {:width 140.0})]
+          (swap! app-state assoc :bt-o8-subview v))
+        (cond
+          (= "Walk-Forward" subview)
+          (do
+            (ui/same-line!)
+            (when-some [v (ui/slider! "WFA IS Bars" (:wfa-is controls) 10.0 200.0 {:width 64.0})]
+              (swap! app-state assoc :bt-wfa-is v))
+            (ui/same-line!)
+            (when-some [v (ui/slider! "WFA OOS Bars" (:wfa-oos controls) 5.0 100.0 {:width 64.0})]
+              (swap! app-state assoc :bt-wfa-oos v))
+            (ui/same-line!)
+            (when-some [v (ui/toggle! "Anchored" (:wfa-anchored? controls))]
+              (swap! app-state assoc :bt-wfa-anchored? v))
+            (ui/same-line!)
+            (when (ui/button! "Run WFA" {:width 86.0})
+              (run-o8-wfa! @app-state)))
 
-  (node-title-color 0.24 0.54 0.42)
-  (node-begin 2 "2. FX Normalizer" 210.0 20.0)
-  (node-input 21 "in")
-  (text (str "Base: " base-ccy (if fx-hedged? " (Hedged)" " (Spot)")))
-  (node-output 22 "norm")
-  (node-end)
-  (node-title-color-pop)
+          (= "Monte Carlo" subview)
+          (do
+            (ui/same-line!)
+            (when-some [v (ui/slider! "MC Trials" (:mc-trials controls) 50.0 2000.0 {:width 68.0})]
+              (swap! app-state assoc :bt-mc-trials v))
+            (ui/same-line!)
+            (when-some [v (ui/slider! "MC Seed" (:mc-seed controls) 1.0 9999.0 {:width 62.0})]
+              (swap! app-state assoc :bt-mc-seed v))
+            (ui/same-line!)
+            (when-some [v (ui/slider! "Max DD %" (:mc-max-dd controls) 5.0 60.0 {:width 64.0})]
+              (swap! app-state assoc :bt-mc-max-dd v))
+            (ui/same-line!)
+            (when (ui/button! "Run MC" {:width 80.0})
+              (run-o8-mc! @app-state)))
 
-  (node-title-color 0.72 0.46 0.14)
-  (node-begin 3 "3. Signal Gen" 415.0 20.0)
-  (node-input 31 "bars")
-  (text strategy)
-  (node-output 32 "sig")
-  (node-end)
-  (node-title-color-pop)
+          (= "Plateau Grid" subview)
+          (do
+            (ui/same-line!)
+            (when (ui/button! "Run Plateau" {:width 105.0})
+              (run-o8-plateau! @app-state))))
 
-  (node-title-color 0.56 0.30 0.66)
-  (node-begin 4 "4. Risk & Exec" 600.0 20.0)
-  (node-input 41 "sig")
-  (text (format "{} {:.0f}bps" (name fill-timing) (double fee-bps)))
-  (node-output 42 "fills")
-  (node-end)
-  (node-title-color-pop)
+        (when error
+          (ui/text-wrapped! (str "Validation error: " error) danger-rgb))
 
-  (node-title-color 0.22 0.48 0.32)
-  (node-begin 5 "5. KPIs" 775.0 20.0)
-  (node-input 51 "fills")
-  (text (str "Trades: " trade-count))
-  (node-end)
-  (node-title-color-pop)
+        (cond
+          (= "Walk-Forward" subview)
+          (do
+            (ui/text! (:summary wfa) info-rgb)
+            (when-not (:empty? wfa)
+              (render-warnings-banner! (:warnings wfa))
+              (when (begin-plot-axes (:title wfa) -1.0 (double plot-h) "UTC Time" (:base-ccy st) true false)
+                (plot-named-line "o8-wfa-eq" "Stitched OOS" 0.14 0.60 0.34 2.2)
+                (each! (fn [ft] (plot-vline ft "Fold" 0.60 0.60 0.66)) (:fold-vlines wfa))
+                (end-plot))
+              (ui/with-table! "o8-wfa-table" 6
+                {:height  tbl-h
+                 :columns [["Fold" 44.0]
+                           ["Chosen Params" 185.0]
+                           ["IS Ret" 74.0]
+                           ["OOS Ret" 74.0]
+                           ["IS/OOS Tr" 78.0]
+                           ["OOS MaxDD" 0.0]]}
+                (fn []
+                  (each! (fn [{:keys [fold params is-ret oos-ret trades oos-dd]}]
+                           (ui/table-next-row!)
+                           (ui/table-next-column!) (ui/text! (str fold))
+                           (ui/table-next-column!) (ui/text! params)
+                           (ui/table-next-column!) (ui/text! is-ret)
+                           (ui/table-next-column!) (ui/text! oos-ret)
+                           (ui/table-next-column!) (ui/text! trades)
+                           (ui/table-next-column!) (ui/text! oos-dd))
+                         (:rows wfa))))))
 
-  (node-link 101 11 21)
-  (node-link 102 22 31)
-  (node-link 103 32 41)
-  (node-link 104 42 51)
-  (nodes-end))
+          (= "Monte Carlo" subview)
+          (do
+            (ui/text! (:summary mc) info-rgb)
+            (when-not (:empty? mc)
+              (render-warnings-banner! (:warnings mc))
+              (when (begin-plot-axes (:title mc) -1.0 (max 135.0 (- (double lower-h) 62.0)) "Max Drawdown (%)" "Trials" false false)
+                (plot-named-bars "o8-mc-dd" "MC Trials" 0.8 0.22 0.50 0.78 0.82)
+                (when-let [v (:dd-p50 mc)]   (plot-vline (double v) "p50"   0.14 0.60 0.34))
+                (when-let [v (:dd-p95 mc)]   (plot-vline (double v) "p95"   0.88 0.56 0.12))
+                (when-let [v (:dd-p99 mc)]   (plot-vline (double v) "p99"   0.82 0.20 0.20))
+                (when-let [v (:dd-limit mc)] (plot-vline (double v) "Limit" 0.56 0.28 0.70))
+                (end-plot))))
 
-(def app-handlers
-  {:plumbline/bold-text
-   (fn [attrs children _]
-     (push-font-bold)
-     (try (text (or (:text attrs) (apply str children) ""))
-          (finally (pop-font))))
+          (= "Plateau Grid" subview)
+          (do
+            (ui/text! (:summary plateau) info-rgb)
+            (when-not (:empty? plateau)
+              (render-warnings-banner! (:warnings plateau))
+              (when (begin-plot-axes (:title plateau) -1.0 (double plot-h) "Ranked Grid Cell" "Return (%)" false false)
+                (plot-named-bars "o8-plat-bars" "Cell Score" 0.7 0.20 0.54 0.76 0.85)
+                (plot-vline (double (:median-vline plateau)) "50th Pct" 0.88 0.56 0.12)
+                (end-plot))
+              (ui/with-table! "o8-plateau-table" 5
+                {:height  tbl-h
+                 :columns [["Params (* Rec, ^ Peak)" 200.0]
+                           ["Score" 74.0]
+                           ["Nbr Mean" 78.0]
+                           ["Stability" 72.0]
+                           ["Class" 0.0]]}
+                (fn []
+                  (each! (fn [{:keys [params score nbr-mean stability class]}]
+                           (ui/table-next-row!)
+                           (ui/table-next-column!) (ui/text! params)
+                           (ui/table-next-column!) (ui/text! score)
+                           (ui/table-next-column!) (ui/text! nbr-mean)
+                           (ui/table-next-column!) (ui/text! stability)
+                           (ui/table-next-column!) (ui/text! class))
+                         (:rows plateau))))))
 
-   :plumbline/bold-colored
-   (fn [attrs children _]
-     (let [[r g b] (:color attrs)]
-       (push-font-bold)
-       (try (text-colored (double r) (double g) (double b)
-                          (or (:text attrs) (apply str children) ""))
-            (finally (pop-font)))))
+          :else
+          (let [has-r? (boolean (seq (:rolling-xs regimes)))]
+            (ui/text! (:summary regimes) info-rgb)
+            (when has-r?
+              (when (begin-plot-axes (:title regimes) -1.0 (double plot-h) "Closed Trade #" "Win Rate (%)" false false)
+                (plot-named-bars "o8-reg-wr" "Rolling Win %" 0.7 0.18 0.54 0.74 0.82)
+                (end-plot)))
+            (ui/with-table! "o8-stress-table" 3
+              {:height  (if has-r? tbl-h (max 120.0 (- (double lower-h) 62.0)))
+               :columns [["Outlier / Period Slice" 170.0]
+                         ["Return" 90.0]
+                         ["Notes / MaxDD" 0.0]]}
+              (fn []
+                (each! (fn [{:keys [case ret note]}]
+                         (ui/table-next-row!)
+                         (ui/table-next-column!) (ui/text! case)
+                         (ui/table-next-column!) (ui/text! ret)
+                         (ui/table-next-column!) (ui/text! note))
+                       (:stress-rows regimes))
+                (each! (fn [{:keys [period bars return max-dd]}]
+                         (ui/table-next-row!)
+                         (ui/table-next-column!) (ui/text! (str "Period " period " (" bars " bars)"))
+                         (ui/table-next-column!) (ui/text! return)
+                         (ui/table-next-column!) (ui/text! (str "MaxDD " max-dd)))
+                       (:period-rows regimes))))))))))
 
-   :plumbline/text-wrapped
-   (fn [attrs children _]
-     (let [[r g b] (:color attrs)]
-       (text-wrapped (double r) (double g) (double b)
-                     (or (:text attrs) (apply str children) ""))))
+(defn- render-column-cruncher! [st all-r lower-h]
+  (let [{:keys [toolbar warnings error summary-line preview buckets-view ranked-rows
+                plot-title plot-h bucket-tbl-h ranked-tbl-h]}
+        (views/project-column-cruncher st all-r lower-h)]
+    (when-some [v (ui/combo! "Column" (:col-cur toolbar) surf/bt-crunch-col-options {:width 140.0})]
+      (swap! app-state assoc
+             :o9-crunch-col      v
+             :o9-filter-mode     nil
+             :o9-filter-preview  nil
+             :o9-verified-filter nil
+             :o9-err             nil))
+    (ui/same-line!)
+    (when-some [v (ui/combo! "Buckets" (:buckets-cur toolbar) surf/bt-crunch-buckets-options {:width 70.0})]
+      (swap! app-state assoc
+             :o9-crunch-buckets  v
+             :o9-filter-mode     nil
+             :o9-filter-preview  nil
+             :o9-verified-filter nil
+             :o9-err             nil))
+    (ui/same-line!)
+    (when (ui/button! "Exclude Worst" {:width 108.0 :disabled (:exclude-worst-disabled toolbar)})
+      (stage-o9-filter! :exclude-worst))
+    (ui/same-line!)
+    (when (ui/button! "Keep Top" {:width 84.0 :disabled (:keep-top-disabled toolbar)})
+      (stage-o9-filter! :keep-top))
+    (ui/same-line!)
+    (when (ui/button! "Verify Filter" {:width 96.0 :disabled (:verify-filter-disabled toolbar)})
+      (verify-o9-filter!))
+    (ui/same-line!)
+    (when (ui/button! "Clear Filter" {:width 88.0 :disabled (:clear-filter-disabled toolbar)})
+      (swap! app-state assoc
+             :o9-filter-mode     nil
+             :o9-filter-preview  nil
+             :o9-verified-filter nil
+             :o9-err             nil))
 
-   :plumbline/sep-text
-   (fn [attrs children _]
-     (separator-text (or (:text attrs) (apply str children) "")))
+    (render-warnings-banner! warnings)
+    (when error
+      (ui/text-wrapped! (str "Cruncher error: " error) danger-rgb))
+    (ui/text! summary-line info-rgb)
 
-   :plumbline/hspacer
-   (fn [attrs _ _]
-     (dummy (double (or (:w attrs) 8.0)) 1.0))
+    (when preview
+      (ui/text-wrapped! (:summary-line preview) [0.14 0.52 0.28])
+      (ui/text-wrapped! (:rule-line preview) info-rgb)
+      (when-let [cl (:cliff-line preview)]
+        (ui/text-wrapped! cl [0.68 0.42 0.10]))
+      (when-let [vl (:verified-line preview)]
+        (ui/text-wrapped! vl ok-rgb)
+        (ui/text-wrapped! (:verified-rule preview) info-rgb)))
 
-   :plumbline/row-surface
-   render-row-surface!
+    (if-not (:ok? buckets-view)
+      (ui/text-wrapped! (or (:disabled-reason buckets-view) "Insufficient buckets.") warn-rgb)
+      (do
+        (when (begin-plot-axes plot-title -1.0 (double plot-h) "Bucket" "Avg R / PnL" false false)
+          (plot-named-bars "o9-crunch-bars" "Bucket Metric" 0.65 0.18 0.54 0.76 0.85)
+          (plot-named-line "o9-crunch-zero" "Zero" 0.55 0.55 0.55 1.2)
+          (end-plot))
+        (ui/with-table! "o9-bucket-table" 7
+          {:height  bucket-tbl-h
+           :columns [["Bucket" 96.0]
+                     ["Range" 140.0]
+                     ["Trades" 54.0]
+                     ["Win %" 62.0]
+                     ["Avg R" 74.0]
+                     ["Total PnL" 84.0]
+                     ["Ex-Top-1" 0.0]]}
+          (fn []
+            (each! (fn [{:keys [label range-str count win-rate-str avg-r-str total-pnl-str ex-top-1-str]}]
+                     (ui/table-next-row!)
+                     (ui/table-next-column!) (ui/text! label)
+                     (ui/table-next-column!) (ui/text! range-str)
+                     (ui/table-next-column!) (ui/text! (str count))
+                     (ui/table-next-column!) (ui/text! win-rate-str)
+                     (ui/table-next-column!) (ui/text! avg-r-str)
+                     (ui/table-next-column!) (ui/text! total-pnl-str)
+                     (ui/table-next-column!) (ui/text! ex-top-1-str))
+                   (:rows buckets-view))))))
 
-   :plumbline/popup-modal
-   (fn [attrs children ctx]
-     (when (begin-popup-modal (:title attrs))
-       (try (ui/render-seq! ctx children)
-            (finally (end-popup)))))
+    (ui/separator! "Ranked Entry-Feature Columns")
+    (ui/with-table! "o9-ranked-table" 7
+      {:height  ranked-tbl-h
+       :columns [["Column" 128.0]
+                 ["Score" 58.0]
+                 ["Spearman" 72.0]
+                 ["Welch t" 68.0]
+                 ["Split" 54.0]
+                 ["Valid/Miss" 76.0]
+                 ["Status" 0.0]]}
+      (fn []
+        (each! (fn [{:keys [col-str score-str spearman-str welch-t-str split-str valid-miss-str status-str]}]
+                 (ui/table-next-row!)
+                 (ui/table-next-column!) (ui/text! col-str)
+                 (ui/table-next-column!) (ui/text! score-str)
+                 (ui/table-next-column!) (ui/text! spearman-str)
+                 (ui/table-next-column!) (ui/text! welch-t-str)
+                 (ui/table-next-column!) (ui/text! split-str)
+                 (ui/table-next-column!) (ui/text! valid-miss-str)
+                 (ui/table-next-column!) (ui/text! status-str))
+               ranked-rows)))))
 
-   :plumbline/data-table
-   render-data-table!
+(defn- render-backtest-tab! [st data layout]
+  (let [{:keys [controls avail-h left-w lower-h warnings bt-result kpi-rows lower-view]}
+        (views/project-backtest-tab st data layout)]
+    (ui/with-child! "bt-controls" {:w left-w :h avail-h :border? true :scroll? true}
+      (fn []
+        (ui/separator! "Data & Execution")
+        (when-some [v (ui/combo! "Range" (:range-cur controls) surf/range-options {:width 155.0})]
+          (swap! app-state assoc :range v)
+          (dispatch-candles-only!))
+        (when-some [v (ui/combo! "Strategy" (:strategy-cur controls) surf/strategy-options {:width 155.0})]
+          (swap! app-state assoc :strategy v))
+        (when-some [v (ui/combo! "Fill Timing" (:fill-timing-cur controls) surf/fill-timing-options {:width 155.0})]
+          (swap! app-state assoc :fill-timing (surf/label->fill-timing v)))
 
-   :plumbline/clipped-tape
-   render-clipped-tape!
+        (ui/separator! "Parameters")
+        (if (:orb? controls)
+          (do
+            (when-some [v (ui/slider! "OR Min" (:or-minutes controls) 5.0 120.0)]
+              (swap! app-state assoc :or-minutes v))
+            (when-some [v (ui/slider! "Min Gap %" (:min-gap-pct controls) 0.0 10.0)]
+              (swap! app-state assoc :min-gap-pct v))
+            (when-some [v (ui/slider! "Min RVOL" (:min-rvol controls) 0.0 5.0)]
+              (swap! app-state assoc :min-rvol v)))
+          (do
+            (when-some [v (ui/slider! "Fast Win" (:fast-win controls) 2.0 30.0)]
+              (swap! app-state assoc :fast-win v))
+            (when-some [v (ui/slider! "Slow Win" (:slow-win controls) 5.0 60.0)]
+              (swap! app-state assoc :slow-win v))
+            (when-some [v (ui/slider! "VWAP Band" (:z-band controls) 0.001 0.03)]
+              (swap! app-state assoc :z-band v))))
+        (when-some [v (ui/slider! "Fee (bps)" (:fee-bps controls) 0.0 50.0)]
+          (swap! app-state assoc :fee-bps v))
+        (when-some [v (ui/slider! "Slip (bps)" (:slippage-bps controls) 0.0 30.0)]
+          (swap! app-state assoc :slippage-bps v))
+        (when-some [v (ui/slider! "Capital" (:initial-capital controls) 1000.0 100000.0)]
+          (swap! app-state assoc :initial-capital v))
+        (when-some [v (ui/toggle! "FX Hedged" (:fx-hedged? controls))]
+          (swap! app-state assoc :fx-hedged? v))
+        (when-some [v (ui/toggle! "Show Pipeline Graph" (:show-pipeline? controls))]
+          (swap! app-state assoc :show-pipeline? v))
 
-   :plumbline/clipped-trade-log
-   render-clipped-trade-log!
+        (render-risk-drawer! (:risk controls))
 
-   :plumbline/candle-plot
-   (fn [{:keys [title price-h vol-h bar-w log-x? show-candles? show-sma? show-vwap? show-trades? has-trades?]} _ _]
-     (when (begin-plot-axes title -1.0 (double price-h) "UTC Time" "Price" (not log-x?) (boolean log-x?))
-       (if show-candles?
-         (plot-ohlc-candles "price" "OHLC" 0.35
-                            0.16 0.64 0.36 1.0
-                            0.80 0.24 0.24 1.0)
-         (plot-named-line "close" "Close" 0.16 0.42 0.68 2.0))
-       (when show-sma?
-         (plot-named-line "sma-fast" "SMA Fast" 0.90 0.55 0.12 1.6)
-         (plot-named-line "sma-slow" "SMA Slow" 0.52 0.32 0.78 1.6))
-       (when show-vwap?
-         (plot-named-line "vwap" "VWAP" 0.12 0.62 0.62 1.8))
-       (when (and show-trades? has-trades?)
-         (plot-named-scatter "tape" "MiFID Trades" 3.2 0.92 0.68 0.10 0.85))
-       (end-plot))
-     (when (begin-plot-axes "Volume" -1.0 (double vol-h) "UTC Time" "Shares" (not log-x?) (boolean log-x?))
-       (plot-named-bars "vol" "Volume" (double bar-w) 0.28 0.52 0.76 0.65)
-       (end-plot)))
+        (ui/separator! "Local Data (CSV/JSONL)")
+        (when (:local? controls)
+          (ui/badge! "LOCAL CSV/JSONL" [0.16 0.56 0.32]))
+        (when-some [v (ui/text-input! "CSV / JSONL Path" (:local-file-path controls)
+                                      {:width 135.0 :commit-on-deactivate? true})]
+          (swap! app-state assoc :local-file-path v :local-file-errors nil))
+        (when (ui/button! "Load CSV" {:width :fill})
+          (load-local-file! (:local-file-path @app-state)))
+        (when (:local? controls)
+          (when (ui/button! "Use Live Data" {:width :fill})
+            (swap! app-state assoc
+                   :data-source       :live
+                   :local-file-errors nil
+                   :bt-cache-key      nil
+                   :status-msg        "Switched back to live/sample venue candles")))
+        (when-let [errs (:local-file-errors controls)]
+          (each! #(ui/text-wrapped! % danger-rgb) errs))
 
-   :plumbline/equity-plot
-   (fn [{:keys [base-ccy height]} _ _]
-     (when (begin-plot-axes (str "Equity Curve (" base-ccy ")") -1.0 (double height) "UTC Time" base-ccy true false)
-       (plot-named-line "equity" "Equity" 0.16 0.52 0.78 2.2)
-       (plot-named-scatter "bt-exit-stop"   "Stop"   4.5 0.85 0.42 0.12 0.95)
-       (plot-named-scatter "bt-exit-gap"    "Gap"    6.0 0.85 0.14 0.14 0.95)
-       (plot-named-scatter "bt-exit-target" "Target" 4.5 0.14 0.64 0.32 0.95)
-       (plot-named-scatter "bt-exit-time"   "Timed"  4.0 0.52 0.34 0.76 0.95)
-       (end-plot)))
+        (ui/separator! "Artifacts (.edn)")
+        (when (ui/button! "Save Result EDN" {:width :fill :disabled (:save-edn-disabled controls)})
+          (save-result-edn!))
+        (when (seq (:status-msg controls))
+          (ui/text-wrapped! (:status-msg controls) [0.20 0.56 0.30]))))
+    (ui/same-line!)
+    (ui/with-child! "bt-workspace" {:w 0.0 :h avail-h :border? false :scroll? true}
+      (fn []
+        (if-not bt-result
+          (ui/text! "Waiting for candle data...")
+          (do
+            (render-warnings-banner! warnings)
+            (render-kpi-row! "kpi-strip-pain" (:row1 kpi-rows))
+            (render-kpi-row! "kpi-strip-edge" (:row2 kpi-rows))
+            (ui/separator!)
+            (when (:show-pipeline? controls)
+              (ui/with-child! "pipeline-pane" {:w 0.0 :h 135.0 :border? true :scroll? false}
+                (fn [] (render-pipeline-graph! st bt-result))))
+            (let [base-ccy (:base-ccy st)]
+              (when (begin-plot-axes (str "Equity Curve (" base-ccy ")") -1.0 185.0 "UTC Time" base-ccy true false)
+                (plot-named-line "equity" "Equity" 0.16 0.52 0.78 2.2)
+                (plot-named-scatter "bt-exit-stop"   "Stop"   4.5 0.85 0.42 0.12 0.95)
+                (plot-named-scatter "bt-exit-gap"    "Gap"    6.0 0.85 0.14 0.14 0.95)
+                (plot-named-scatter "bt-exit-target" "Target" 4.5 0.14 0.64 0.32 0.95)
+                (plot-named-scatter "bt-exit-time"   "Timed"  4.0 0.52 0.34 0.76 0.95)
+                (end-plot)))
+            (when-some [v (ui/combo! "Lower View" lower-view surf/bt-lower-view-options {:width 175.0})]
+              (swap! app-state assoc :bt-lower-view v))
+            (cond
+              (= "Exit Audit" lower-view)
+              (render-exit-audit! bt-result lower-h)
 
-   :plumbline/drawdown-plot
-   (fn [{:keys [height]} _ _]
-     (when (begin-plot-axes "Drawdown (%)" -1.0 (double height) "UTC Time" "%" true false)
-       (plot-named-line "dd" "Drawdown %" 0.80 0.22 0.22 1.8)
-       (end-plot)))
+              (= "Trade Log" lower-view)
+              (render-trade-log! st controls bt-result lower-h)
 
-   :plumbline/excursion-plot
-   (fn [attrs _ _]
-     ((get excursion-plot-renderers (:subview attrs) render-mae-scatter-plot!) attrs))
+              (= "Stop Ablation" lower-view)
+              (render-stop-ablation! (:ablation data) lower-h)
 
-   :plumbline/replay-plot
-   (fn [{:keys [title height k-val show-k? en-t ex-t mae-t mfe-t]} _ _]
-     (when (begin-plot-axes title -1.0 (double height) "UTC Time" "Price" true false)
-       (plot-ohlc-candles "bt-replay" "OHLC" 0.35
-                          0.14 0.62 0.34 1.0
-                          0.78 0.22 0.22 1.0)
-       (plot-named-segments "rep-seg-entry"    "Entry"        0.20 0.48 0.80 1.4)
-       (plot-named-segments "rep-seg-stop"     "Stop"         0.82 0.22 0.20 1.6)
-       (plot-named-segments "rep-seg-target"   "Target"       0.14 0.64 0.30 1.6)
-       (plot-named-segments "rep-seg-p90"      "Win p90 Heat" 0.44 0.36 0.78 1.5)
-       (when show-k?
-         (plot-named-segments "rep-seg-k" (format "k={:.2f} ATR" (double k-val)) 0.88 0.56 0.12 1.6))
-       (plot-named-segments "rep-seg-giveback" "Giveback"     0.90 0.45 0.12 2.0)
-       (plot-named-scatter  "rep-entry-pt"     "Entry ▲"      6.5 0.16 0.52 0.86 1.0)
-       (plot-named-scatter  "rep-exit-pt"      "Exit ▼"       6.5 0.78 0.22 0.22 1.0)
-       (plot-named-scatter  "rep-mae-pt"       "MAE ◆"        6.0 0.88 0.18 0.18 1.0)
-       (plot-named-scatter  "rep-mfe-pt"       "MFE ★"        6.5 0.90 0.66 0.08 1.0)
-       (plot-vline (double en-t)  "Entry" 0.16 0.52 0.86)
-       (plot-vline (double ex-t)  "Exit"  0.78 0.22 0.22)
-       (plot-vline (double mae-t) "MAE"   0.85 0.35 0.18)
-       (plot-vline (double mfe-t) "MFE"   0.86 0.64 0.10)
-       (end-plot)))
+              (= "Excursion & Sweep" lower-view)
+              (render-excursion-sweep! st controls bt-result (:o7 data) lower-h)
 
-   :plumbline/validation-plot
-   (fn [attrs _ _]
-     (when-let [f (get validation-plot-renderers (:subview attrs))]
-       (f attrs)))
+              (= "Trade Replay" lower-view)
+              (render-trade-replay! st controls (:o7 data) lower-h)
 
-   :plumbline/cruncher-plot
-   (fn [{:keys [title height]} _ _]
-     (when (begin-plot-axes title -1.0 (double height) "Bucket" "Avg R / PnL" false false)
-       (plot-named-bars "o9-crunch-bars" "Bucket Metric" 0.65 0.18 0.54 0.76 0.85)
-       (plot-named-line "o9-crunch-zero" "Zero" 0.55 0.55 0.55 1.2)
-       (end-plot)))
+              (= "Validation (O8)" lower-view)
+              (render-validation! st controls (some? (:candle-series data)) (:regimes data) lower-h)
 
-   :plumbline/pipeline-graph
-   render-pipeline-graph!
+              (= "Column Cruncher (O9)" lower-view)
+              (render-column-cruncher! st (:o9-all data) lower-h)
 
-   :plumbline/screensaver-plots
-   (fn [{:keys [label mic currency bar-width price-h vol-h]} _ _]
-     (when (begin-plot-axes (str label " (" mic " 5m " currency ")##ss-main")
-                            -1.0 (double price-h) "UTC Time" "Price" true false)
-       (plot-ohlc-candles "ss-price" "OHLC" 0.42
-                          0.16 0.68 0.38 1.0
-                          0.84 0.24 0.24 1.0)
-       (plot-named-line "ss-sma-fast" "SMA Fast" 0.92 0.58 0.14 1.8)
-       (plot-named-line "ss-sma-slow" "SMA Slow" 0.56 0.36 0.84 1.8)
-       (plot-named-line "ss-vwap" "VWAP" 0.14 0.68 0.68 2.0)
-       (end-plot))
-     (when (begin-plot-axes "Volume##ss-vol" -1.0 (double vol-h) "UTC Time" "Shares" true false)
-       (plot-named-bars "ss-vol" "Volume" (double bar-width) 0.28 0.54 0.80 0.72)
-       (end-plot)))})
+              :else
+              (when (begin-plot-axes "Drawdown (%)" -1.0 (double lower-h) "UTC Time" "%" true false)
+                (plot-named-line "dd" "Drawdown %" 0.80 0.22 0.22 1.8)
+                (end-plot)))))))))
 
-(def studio-handlers (merge ui/default-handlers app-handlers))
-
-(def studio-action-styles
-  {:error-badge
-   (fn [d ctx]
-     (when-let [cmd (ui/render-action! d {:width 0.0 :color [0.80 0.25 0.18]})]
-       (when-let [emit-fn (:emit! ctx)]
-         (emit-fn cmd))))})
-
-(def studio-render-ctx
-  {:emit!         emit!
-   :handlers      studio-handlers
-   :action-styles studio-action-styles})
-
-;; ---------- Cached Per-Tab Data Assembly (Zero `case`) ----------
+;; ---------- Cached Per-Tab Data Assembly ----------
 
 (def ^:private lower-view-data-builders
   {"Stop Ablation"
@@ -1786,6 +2181,14 @@
                :warnings      (collect-active-warnings st)}
               extra)))})
 
+(def ^:private tab-renderers
+  {:explorer render-explorer-tab!
+   :charts   render-charts-tab!
+   :tape     render-tape-tab!
+   :backtest render-backtest-tab!})
+
+;; ---------- Fullscreen Animated Chart Screensaver ----------
+
 (defn- render-screensaver! [st]
   (let [now               (double (elapsed-seconds))
         act               (long (activity-sequence))
@@ -1808,8 +2211,29 @@
             frame    (ss/project-frame next-ss playlist now)]
         (when frame
           (upload-screensaver-buffers! frame)
-          (let [layout {:avail-w (content-avail-x) :avail-h (content-avail-y)}]
-            (ui/render! (views/view-screensaver st frame layout) studio-render-ctx)))))))
+          (let [layout {:avail-w (content-avail-x) :avail-h (content-avail-y)}
+                vm     (views/project-screensaver frame layout)]
+            (when vm
+              (ui/with-bold-font! #(ui/text! (:title-line vm)))
+              (ui/same-line!)
+              (ui/text! (:change-line vm) (:change-rgb vm))
+              (ui/same-line!)
+              (ui/text! (:slide-line vm) [0.50 0.54 0.58])
+              (ui/same-line!)
+              (when (ui/button! "Exit Screensaver")
+                (exit-screensaver!))
+              (ui/separator!)
+              (when (begin-plot-axes (:plot-title vm) -1.0 (double (:price-h vm)) "UTC Time" "Price" true false)
+                (plot-ohlc-candles "ss-price" "OHLC" 0.42
+                                   0.16 0.68 0.38 1.0
+                                   0.84 0.24 0.24 1.0)
+                (plot-named-line "ss-sma-fast" "SMA Fast" 0.92 0.58 0.14 1.8)
+                (plot-named-line "ss-sma-slow" "SMA Slow" 0.56 0.36 0.84 1.8)
+                (plot-named-line "ss-vwap" "VWAP" 0.14 0.68 0.68 2.0)
+                (end-plot))
+              (when (begin-plot-axes "Volume##ss-vol" -1.0 (double (:vol-h vm)) "UTC Time" "Shares" true false)
+                (plot-named-bars "ss-vol" "Volume" (double (:bar-width vm)) 0.28 0.54 0.80 0.72)
+                (end-plot)))))))))
 
 ;; ---------- Sokol Frame Callback ----------
 
@@ -1817,23 +2241,22 @@
   (ensure-initialized!)
   (tick-transport!)
   (let [st @app-state]
-    (when (begin-root "Plumbline Studio")
-      (if (get-in st [:screensaver :active?])
-        (render-screensaver! st)
-        (do
-          (ui/render! (views/view-studio-header st) studio-render-ctx)
-          (when (:sync-tab st)
-            (swap! app-state assoc :sync-tab nil))
-          (when (= :backtest (:active-tab @app-state))
-            (ensure-backtest!))
-          (let [st'    @app-state
-                tab    (:active-tab st')
-                data-f (get tab-data-builders tab (:explorer tab-data-builders))
-                data   (data-f st')
-                layout {:avail-w (content-avail-x)
-                        :avail-h (content-avail-y)}]
-            (ui/render! (views/view-active-tab st' data layout) studio-render-ctx)))))
-    (end-root)))
+    (ui/with-root! "Plumbline Studio"
+      (fn []
+        (if (get-in st [:screensaver :active?])
+          (render-screensaver! st)
+          (do
+            (render-studio-header! st)
+            (when (= :backtest (:active-tab @app-state))
+              (ensure-backtest!))
+            (let [st'      @app-state
+                  tab      (:active-tab st')
+                  data-f   (get tab-data-builders tab (:explorer tab-data-builders))
+                  render-f (get tab-renderers tab render-explorer-tab!)
+                  data     (data-f st')
+                  layout   {:avail-w (content-avail-x)
+                            :avail-h (content-avail-y)}]
+              (render-f st' data layout))))))))
 
 (defn -main [& _args]
   (println "plumbline.studio loaded; GUI entry is cpp/gui_main.cpp"))

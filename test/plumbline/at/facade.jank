@@ -1,12 +1,102 @@
 (ns plumbline.at.facade
-  "GOOS ApplicationForAT facade over kit.test-driver (:ui/test-driver).
-   Translates domain-level actions into minimal GUI driver primitives
-   (step!, click!, type!, visible-widgets, screenshot!) with structured
-   diagnostic failures."
+  "GOOS ApplicationForAT facade over kit.imgui-te (:ui/imgui-test-engine).
+   Translates domain-level actions into real Dear ImGui Test Engine primitives
+   (click!, combo-select!, input!, wheel!, scroll-to-y!, gather-items,
+   visible-texts, screenshot!) with structured diagnostic failures."
   (:include "cstdlib")
   (:require [clojure.string :as str]
-            [kit.test-driver :as td]
+            [kit.imgui-te :as te]
             [plumbline.core.result :as r]))
+
+(def ^:private studio-window-title "Plumbline Studio")
+
+;; ---------- Pure Dear ImGui ImHashStr (IEEE CRC32, zero-RPC ID matching) ----------
+
+(def ^:private crc32-table
+  (let [poly 0xEDB88320]
+    (mapv (fn [n]
+            (loop [c (long n) k 0]
+              (if (< k 8)
+                (recur (if (not= 0 (bit-and c 1))
+                         (bit-xor (unsigned-bit-shift-right c 1) poly)
+                         (unsigned-bit-shift-right c 1))
+                       (inc k))
+                (bit-and c 0xFFFFFFFF))))
+          (range 256))))
+
+(defn- im-hash-str
+  "Exact pure-Clojure match of Dear ImGui's `ImHashStr(s, 0, seed)`."
+  ([s] (im-hash-str s 0))
+  ([s seed]
+   (let [inv-seed (bit-and (bit-not (long seed)) 0xFFFFFFFF)
+         n        (count s)]
+     (loop [i 0 crc inv-seed]
+       (if (>= i n)
+         (bit-and (bit-not crc) 0xFFFFFFFF)
+         (let [ch   (int (nth s i))
+               crc' (if (and (= ch 35) ;; '#'
+                             (< (+ i 2) n)
+                             (= (int (nth s (+ i 1))) 35)
+                             (= (int (nth s (+ i 2))) 35))
+                      inv-seed
+                      crc)
+               idx  (bit-and (bit-xor crc' (bit-and ch 0xFF)) 0xFF)
+               nxt  (bit-xor (unsigned-bit-shift-right crc' 8) (nth crc32-table idx))]
+           (recur (inc i) (bit-and nxt 0xFFFFFFFF))))))))
+
+(defn- escape-te-segment [s]
+  (-> (str s)
+      (str/replace "\\" "\\\\")
+      (str/replace "/" "\\/")))
+
+(def ^:private root-win-id (im-hash-str studio-window-title 0))
+(def ^:private main-tabs-id (im-hash-str "main-tabs" root-win-id))
+
+(defn- child-window-spec [child-name]
+  (let [item-id  (im-hash-str child-name root-win-id)
+        win-name (str studio-window-title "/" child-name "_" (format "{:08X}" item-id))
+        win-id   (im-hash-str win-name 0)
+        prefix   (str "//" (escape-te-segment win-name))]
+    {:win-id win-id :prefix prefix}))
+
+(def ^:private bt-controls-win  (child-window-spec "bt-controls"))
+(def ^:private bt-workspace-win (child-window-spec "bt-workspace"))
+
+(def ^:private tab-label->path
+  {"Explorer" "main-tabs/Explorer##explorer"
+   "Charts"   "main-tabs/Charts##charts"
+   "Tape"     "main-tabs/Tape##tape"
+   "Backtest" "main-tabs/Backtest##backtest"})
+
+(def ^:private root-combo-labels
+  ["Presets" "Base CCY" "Venue" "Currency" "Interval" "Range" "Segment"])
+
+(def ^:private bt-controls-only-labels
+  #{"Strategy" "Fill Timing" "Stop" "Stop Eval" "Sizing" "EOD Flat" "CSV / JSONL Path"})
+
+(def ^:private bt-workspace-only-labels
+  #{"Lower View" "Trade Filter" "Sub-View" "Leak Reel" "O8 Sub-View" "Column" "Buckets"})
+
+(def ^:private root-direct-labels
+  #{"Presets" "Base CCY" "Venue" "Currency" "Interval" "Segment"
+    "Refresh" "API Token" "Hide Token" "Dark" "Light" "Screensaver"
+    "Exit Screensaver" "Instrument" "Go" "Apply & Fetch"
+    "Next Block (>= 50k)" "Export Tape CSV"})
+
+(def ^:private unnamed-id->label
+  "Exact ImGuiID -> visible label map for BeginTabItem and BeginCombo widgets
+   whose DebugLabel is blank in Dear ImGui 1.91.5 GatherItems."
+  (merge
+   {(im-hash-str "Explorer##explorer" main-tabs-id) "Explorer"
+    (im-hash-str "Charts##charts"     main-tabs-id) "Charts"
+    (im-hash-str "Tape##tape"         main-tabs-id) "Tape"
+    (im-hash-str "Backtest##backtest" main-tabs-id) "Backtest"}
+   (into {} (map (fn [lbl] [(im-hash-str lbl root-win-id) lbl])
+                 root-combo-labels))
+   (into {} (map (fn [lbl] [(im-hash-str lbl (:win-id bt-controls-win)) lbl])
+                 (conj bt-controls-only-labels "Range")))
+   (into {} (map (fn [lbl] [(im-hash-str lbl (:win-id bt-workspace-win)) lbl])
+                 bt-workspace-only-labels))))
 
 (defn- getenv-str [k]
   (let [p (cpp/std.getenv (str k))]
@@ -15,80 +105,129 @@
         (when-not (str/blank? s) s)))))
 
 (defn- check!
-  "Unwraps [:ok val] or throws ex-info with structured widget diagnostics."
+  "Unwraps [:ok val] or throws ex-info with structured diagnostics."
   [res ctx-msg]
   (if (r/ok? res)
     (second res)
     (throw (ex-info (str ctx-msg ": " (pr-str (second res)))
                     {:result res}))))
 
+(defn- strip-imgui-id [s]
+  (let [txt (str (or s ""))
+        idx (str/index-of txt "##")]
+    (if idx (subs txt 0 idx) txt)))
+
+(defn- exists-path? [path]
+  (let [res (te/exists? path)]
+    (and (r/ok? res) (true? (:exists (second res))))))
+
+(defn- resolve-te-path
+  "Resolves a plain widget label to an exact ImGuiTestRef path with zero wasted probes."
+  [label]
+  (cond
+    (or (str/starts-with? label "**/")
+        (str/starts-with? label "//"))
+    label
+
+    (contains? tab-label->path label)
+    (get tab-label->path label)
+
+    (contains? bt-controls-only-labels label)
+    (str (:prefix bt-controls-win) "/" (escape-te-segment label))
+
+    (contains? bt-workspace-only-labels label)
+    (str (:prefix bt-workspace-win) "/" (escape-te-segment label))
+
+    (contains? root-direct-labels label)
+    (escape-te-segment label)
+
+    (= "Range" label)
+    (if (exists-path? "Range")
+      "Range"
+      (str (:prefix bt-controls-win) "/Range"))
+
+    :else
+    (str "**/" (escape-te-segment label))))
+
 (defn start-studio!
-  "Launches plumbline-studio in --test-driver mode and steps initial settle frames.
+  "Launches plumbline-studio-te in --test-engine mode and binds the Studio root window.
    Options:
      :mock?     true (default, clears SPARCERO_API_TOKEN for offline sample mode)
      :backend   :null (default, fast renderless) | :xvfb (OpenGL + screenshots)
-     :binary    path to test-driver-enabled Studio APE (default target/plumbline-studio-td.com)
+     :binary    path to test-engine-enabled Studio APE (default ./target/plumbline-studio-te.com)
      :env       extra env map merged into subprocess environment"
   [{:keys [mock? backend binary env]
     :or   {mock? true env {}}}]
   (let [bin   (or binary
                   (getenv-str "PLUMBLINE_STUDIO_BIN")
-                  "./target/plumbline-studio-td.com")
+                  "./target/plumbline-studio-te.com")
         bk    (or backend
                   (when (= "xvfb" (getenv-str "PLUMBLINE_AT_BACKEND")) :xvfb)
                   :null)
         env'  (cond-> (into {} env)
                 mock? (assoc "SPARCERO_API_TOKEN" ""))
-        conn  (check! (td/connect-process! {:binary bin :backend bk :env env'})
-                      "Failed to launch Studio test-driver")]
-    (check! (td/step! 3) "Failed to settle initial Studio frames")
+        conn  (check! (te/connect-process! {:binary bin :backend bk :env env'})
+                      "Failed to launch Studio test-engine")]
+    (check! (te/set-ref! studio-window-title)
+            (str "Failed to set test-engine ref to " studio-window-title))
     {:handle (:handle conn) :backend bk :binary bin}))
 
 (defn stop-studio!
-  "Cleanly shuts down the Studio test-driver process."
+  "Cleanly shuts down the Studio test-engine process."
   [{:keys [handle]}]
-  (td/disconnect-process! handle))
+  (te/disconnect-process! handle))
 
 (defn step!
   "Advances Studio by `n` frames."
   [_ctx n]
-  (check! (td/step! n) (str "Failed stepping " n " frames")))
+  (check! (te/step! n) (str "Failed stepping " n " frames")))
 
 (defn open-tab!
-  "Clicks a top-level tab by visible label and steps 2 settle frames."
+  "Clicks a top-level tab by keyword (:explorer, :charts, :tape, :backtest)."
   [_ctx tab]
-  (let [label (case tab
-                :explorer "Explorer"
-                :charts   "Charts"
-                :tape     "Tape"
-                :backtest "Backtest")]
-    (check! (td/click! label) (str "Tab not found: " label))
-    (check! (td/step! 2) "Failed to settle after tab switch")))
+  (let [path (case tab
+               :explorer "main-tabs/Explorer##explorer"
+               :charts   "main-tabs/Charts##charts"
+               :tape     "main-tabs/Tape##tape"
+               :backtest "main-tabs/Backtest##backtest")]
+    (check! (te/click! path) (str "Tab not found: " path))))
 
 (defn click!
-  "Clicks any visible widget by exact label and returns the click metadata."
+  "Clicks any visible widget by exact label (searches root and child windows)."
   [_ctx label]
-  (check! (td/click! label) (str "Widget not found: " label)))
+  (let [path (resolve-te-path label)]
+    (check! (te/click! path) (str "Widget not found: " label))))
 
 (defn type!
-  "Focuses widget by exact label, types text + Enter, and settles."
+  "Focuses widget by exact label and enters text via ImGuiTestContext::ItemInputValue."
   [_ctx label text]
-  (check! (td/type! label text) (str "Input widget not found: " label)))
+  (let [path (resolve-te-path label)]
+    (check! (te/input! path text) (str "Input widget not found: " label))))
 
 (defn visible-widgets
-  "Returns the vector of visible {:label :kind :x :y :w :h} maps in the current frame."
+  "Returns visible interactive items (from te/gather-items with ##id stripped
+   and BeginTabItem/BeginCombo IDs resolved in O(1)) combined with rendered
+   text widgets (from te/visible-texts)."
   [_ctx]
-  (check! (td/visible-widgets) "Failed to read visible widgets"))
+  (let [raw-items (check! (te/gather-items) "Failed to gather ImGui items")
+        items     (mapv (fn [it]
+                          (let [lbl (strip-imgui-id (:label it))]
+                            (assoc it :label (if (str/blank? lbl)
+                                               (get unnamed-id->label (:id it) "")
+                                               lbl))))
+                        raw-items)
+        texts     (check! (te/visible-texts) "Failed to read visible texts")]
+    (into items texts)))
 
 (defn visible-labels
-  "Returns the set of visible widget labels in the current frame."
+  "Returns the set of visible widget and rendered text labels in the current frame."
   [ctx]
   (->> (visible-widgets ctx)
        (map :label)
        set))
 
 (defn visible-labels-matching
-  "Returns visible widget labels containing any case-insensitive substring."
+  "Returns visible widget/text labels containing any case-insensitive substring."
   [ctx needles]
   (let [lows (mapv str/lower-case needles)]
     (->> (visible-widgets ctx)
@@ -98,69 +237,62 @@
                      (some #(str/includes? l %) lows))))
          vec)))
 
-(defn- select-combo!
-  "Opens a combo_search widget by label, scrolls the popup if the desired option
-   lies below the initial 7-item fold (e.g. 8-item Lower View or 14-item Column),
-   clicks the option, and settles."
-  [ctx combo-label option-label settle-frames]
-  (let [before (visible-labels ctx)]
-    (click! ctx combo-label)
-    (step! ctx 1)
-    (loop [tries 0]
-      (let [vis (visible-widgets ctx)
-            lbls (set (map :label vis))]
-        (when (and (not (contains? lbls option-label))
-                   (< tries 6))
-          (when-let [anchor (last (remove #(contains? before %) (map :label vis)))]
-            (td/wheel! anchor -4.0)
-            (step! ctx 2)
-            (recur (inc tries))))))
-    (click! ctx option-label)
-    (step! ctx settle-frames)))
+(defn select-combo!
+  "Opens the combo matching `combo-label` and selects `option-label` via ImGui Test Engine."
+  [_ctx combo-label option-label]
+  (let [path (resolve-te-path combo-label)]
+    (check! (te/combo-select! path option-label)
+            (str "Failed selecting '" option-label "' in combo '" combo-label "'"))))
 
 (defn select-preset!
   "Selects a preset instrument from Explorer's Presets selector."
   [ctx preset-label]
-  (select-combo! ctx "Presets" preset-label 3))
+  (select-combo! ctx "Presets" preset-label))
 
 (defn select-venue!
   "Selects a trading venue MIC from the Venue selector."
   [ctx mic]
-  (select-combo! ctx "Venue" mic 3))
+  (select-combo! ctx "Venue" mic))
 
 (defn select-segment!
   "Selects a MiFID II segment MIC ('ALL', 'XETA', 'XEMA', ...) on the Tape tab."
   [ctx seg]
-  (select-combo! ctx "Segment" seg 2))
+  (select-combo! ctx "Segment" seg))
 
 (defn select-currency!
   "Selects a candle or tape currency ('Auto' or ISO code like 'EUR'/'GBP'/'USD')."
   [ctx ccy]
-  (select-combo! ctx "Currency" ccy 3))
+  (select-combo! ctx "Currency" ccy))
 
 (defn wheel!
   "Scrolls the mouse wheel vertically by `delta-y` over the visible widget matching
    `label` (or viewport center if nil/\"\"). Negative scrolls down; positive up."
-  [ctx label delta-y]
-  (check! (td/wheel! label delta-y) (str "Failed wheel over " (pr-str label)))
-  (step! ctx 2))
+  [_ctx label delta-y]
+  (let [target (if (or (nil? label) (str/blank? (str label)))
+                 ""
+                 (resolve-te-path label))]
+    (check! (te/wheel! target delta-y) (str "Failed wheel over " (pr-str label)))))
+
+(defn scroll-to-y!
+  "Scrolls the scrollable window/table/child matching `window-ref` to vertical offset `y`."
+  [_ctx window-ref y]
+  (check! (te/scroll-to-y! (str window-ref) y)
+          (str "Failed scroll-to-y on " (pr-str window-ref))))
 
 (defn next-tape-block!
   "Clicks Next Block (>= 50k) on the Transaction Tape tab to jump to the next block print."
   [ctx]
-  (click! ctx "Next Block (>= 50k)")
-  (step! ctx 3))
+  (click! ctx "Next Block (>= 50k)"))
 
 (defn export-tape-csv!
   "Exports the active filtered Transaction Tape to CSV."
   [ctx]
-  (click! ctx "Export Tape CSV")
-  (step! ctx 2))
+  (click! ctx "Export Tape CSV"))
 
 (defn select-range!
   "Selects a MiFID II candle range preset ('1d', '5d', '30d', '90d', 'all')."
   [ctx range-preset]
-  (select-combo! ctx "Range" range-preset 3))
+  (select-combo! ctx "Range" range-preset))
 
 (defn select-fill-timing!
   "Selects Backtest execution fill timing (:next-open or :same-close)."
@@ -168,134 +300,120 @@
   (let [lbl (case timing-kw
               :next-open  "Next Open"
               :same-close "Same Close (Legacy)")]
-    (select-combo! ctx "Fill Timing" lbl 3)))
+    (select-combo! ctx "Fill Timing" lbl)))
 
 (defn lookup-instrument!
   "Enters an arbitrary ISIN or instrument string into the persistent Instrument toolbar."
   [ctx query]
-  (type! ctx "Instrument" query)
-  (step! ctx 3))
+  (type! ctx "Instrument" query))
 
 (defn load-local-file!
   "Enters a local CSV/JSONL path in Backtest and clicks Load CSV."
   [ctx file-path]
   (type! ctx "CSV / JSONL Path" file-path)
-  (step! ctx 1)
-  (click! ctx "Load CSV")
-  (step! ctx 3))
+  (click! ctx "Load CSV"))
 
 (defn use-live-data!
   "Switches Backtest back from local CSV/JSONL to live/sample venue candles."
   [ctx]
-  (click! ctx "Use Live Data")
-  (step! ctx 3))
+  (click! ctx "Use Live Data"))
 
 (defn toggle-risk-core!
   "Toggles the collapsible Risk Core (O6) drawer in Backtest."
   [ctx]
-  (click! ctx "Risk Core")
-  (step! ctx 2))
+  (click! ctx "Risk Core"))
 
 (defn select-risk-stop!
-  "Selects the active stop-loss kind ('None', 'Fixed %', 'ATR', 'Trailing ATR')."
+  "Selects the active stop-loss kind ('None', 'Fixed %', 'ATR', 'Trailing ATR', 'OR Low', 'OR Mid')."
   [ctx stop-kind]
-  (select-combo! ctx "Stop" stop-kind 3))
+  (select-combo! ctx "Stop" stop-kind))
 
 (defn select-risk-sizing!
   "Selects the position sizing mode ('Fixed %', 'Risk % (1R)')."
   [ctx sizing-kind]
-  (select-combo! ctx "Sizing" sizing-kind 3))
+  (select-combo! ctx "Sizing" sizing-kind))
 
 (defn select-lower-view!
-  "Switches the Backtest lower analysis view ('Drawdown', 'Exit Audit', 'Trade Log', 'Stop Ablation', 'Excursion & Sweep', 'Trade Replay')."
+  "Switches the Backtest lower analysis view."
   [ctx view-label]
-  (select-combo! ctx "Lower View" view-label 3))
+  (select-combo! ctx "Lower View" view-label))
 
 (defn select-excursion-subview!
   "Switches the Excursion & Sweep sub-view ('MAE Scatter', 'MFE Giveback', 'Stop Sweep', 'E-Ratio')."
   [ctx subview-label]
-  (select-combo! ctx "Sub-View" subview-label 3))
+  (select-combo! ctx "Sub-View" subview-label))
 
 (defn verify-stop!
   "Clicks 'Verify Stop' to run the E6 stateful Shortcut-vs-Reality Diff."
   [ctx]
-  (click! ctx "Verify Stop")
-  (step! ctx 3))
+  (click! ctx "Verify Stop"))
 
 (defn select-leak-reel!
-  "Switches the Trade Replay Leak Reel filter ('All', 'Worst MAE', 'Round-Trippers', 'Stopped-Then-Ran', 'Ambiguous')."
+  "Switches the Trade Replay Leak Reel filter."
   [ctx filter-label]
-  (select-combo! ctx "Leak Reel" filter-label 3))
+  (select-combo! ctx "Leak Reel" filter-label))
 
 (defn inspect-trade-row!
   "Clicks the Trade Log's 1-click Inspect action for closed trade index `idx`."
   [ctx idx]
-  (click! ctx (str "Inspect #" (inc (long idx))))
-  (step! ctx 3))
+  (click! ctx (str "Inspect #" (inc (long idx)))))
 
 (defn select-o8-subview!
-  "Switches the Validation (O8) sub-view ('Walk-Forward', 'Monte Carlo', 'Plateau Grid', 'Regimes & Stress')."
+  "Switches the Validation (O8) sub-view."
   [ctx subview-label]
-  (select-combo! ctx "O8 Sub-View" subview-label 3))
+  (select-combo! ctx "O8 Sub-View" subview-label))
 
 (defn run-wfa!
   "Clicks 'Run WFA' in the Validation (O8) Walk-Forward sub-view."
   [ctx]
-  (click! ctx "Run WFA")
-  (step! ctx 3))
+  (click! ctx "Run WFA"))
 
 (defn run-mc!
   "Clicks 'Run MC' in the Validation (O8) Monte Carlo sub-view."
   [ctx]
-  (click! ctx "Run MC")
-  (step! ctx 3))
+  (click! ctx "Run MC"))
 
 (defn run-plateau!
   "Clicks 'Run Plateau' in the Validation (O8) Plateau Grid sub-view."
   [ctx]
-  (click! ctx "Run Plateau")
-  (step! ctx 3))
+  (click! ctx "Run Plateau"))
 
 (defn select-strategy!
   "Selects a Backtest strategy ('sma-crossover', 'ema-crossover', 'vwap-reversion', 'buy-and-hold', 'orb', 'expr')."
   [ctx strat-label]
-  (select-combo! ctx "Strategy" strat-label 3))
+  (select-combo! ctx "Strategy" strat-label))
 
 (defn select-crunch-column!
   "Selects an entry feature column inside Column Cruncher (O9), e.g. ':rvol' or ':gap-pct'."
   [ctx col-label]
-  (select-combo! ctx "Column" col-label 2))
+  (select-combo! ctx "Column" col-label))
 
 (defn select-crunch-buckets!
   "Selects bucket count ('2', '3', '4', '5') inside Column Cruncher (O9)."
   [ctx bucket-label]
-  (select-combo! ctx "Buckets" bucket-label 2))
+  (select-combo! ctx "Buckets" bucket-label))
 
 (defn exclude-worst-bucket!
   "Clicks 'Exclude Worst' in Column Cruncher (O9) to stage a tail-prune filter preview."
   [ctx]
-  (click! ctx "Exclude Worst")
-  (step! ctx 3))
+  (click! ctx "Exclude Worst"))
 
 (defn keep-top-bucket!
   "Clicks 'Keep Top' in Column Cruncher (O9) to stage a top-regime filter preview."
   [ctx]
-  (click! ctx "Keep Top")
-  (step! ctx 3))
+  (click! ctx "Keep Top"))
 
 (defn verify-crunch-filter!
   "Clicks 'Verify Filter' in Column Cruncher (O9) to run stateful Shortcut-vs-Reality Diff."
   [ctx]
-  (click! ctx "Verify Filter")
-  (step! ctx 3))
+  (click! ctx "Verify Filter"))
 
 (defn clear-crunch-filter!
   "Clicks 'Clear Filter' in Column Cruncher (O9) to reset active filter preview and verified diff."
   [ctx]
-  (click! ctx "Clear Filter")
-  (step! ctx 2))
+  (click! ctx "Clear Filter"))
 
 (defn screenshot!
   "Captures the current OpenGL framebuffer to PNG (or returns :err under :null backend)."
   [_ctx path]
-  (td/screenshot! path))
+  (te/screenshot! path))
