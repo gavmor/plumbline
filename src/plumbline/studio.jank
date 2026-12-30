@@ -2,6 +2,7 @@
   (:include "plot_bridge.hpp")
   (:require [clojure.string :as str]
             [kit.diag :as diag]
+            [kit.prof :as prof]
             [kit.ui-components :as ui]
             [kit.ui-facade :as facade]
             [kit.ui-tree :as tree]
@@ -1814,25 +1815,36 @@
 ;; ---------- Sokol Frame Callback ----------
 
 (defn draw-frame! []
-  (ensure-initialized!)
-  (tick-transport!)
+  (prof/with-scope "plumbline/ensure-initialized!"
+    (ensure-initialized!))
+  (prof/with-scope "plumbline/tick-transport!"
+    (tick-transport!))
   (let [st @app-state]
     (when (begin-root "Plumbline Studio")
       (if (get-in st [:screensaver :active?])
-        (render-screensaver! st)
+        (prof/with-scope "plumbline/render-screensaver!"
+          (render-screensaver! st))
         (do
-          (ui/render! (views/view-studio-header st) studio-render-ctx)
+          (let [hdr (prof/with-scope "plumbline/build-header-view"
+                      (views/view-studio-header st))]
+            (ui/render! hdr studio-render-ctx))
           (when (:sync-tab st)
             (swap! app-state assoc :sync-tab nil))
           (when (= :backtest (:active-tab @app-state))
-            (ensure-backtest!))
+            (prof/with-scope "plumbline/ensure-backtest!"
+              (ensure-backtest!)))
           (let [st'    @app-state
                 tab    (:active-tab st')
                 data-f (get tab-data-builders tab (:explorer tab-data-builders))
-                data   (data-f st')
+                data   (prof/with-scope "plumbline/build-tab-data"
+                         (data-f st'))
                 layout {:avail-w (content-avail-x)
-                        :avail-h (content-avail-y)}]
-            (ui/render! (views/view-active-tab st' data layout) studio-render-ctx)))))
+                        :avail-h (content-avail-y)}
+                tree   (prof/with-scope "plumbline/build-active-tab-view"
+                         (views/view-active-tab st' data layout))]
+            (when-let [cs (:candle-series data)]
+              (prof/data! "plumbline_candles##count" (count (:candles cs))))
+            (ui/render! tree studio-render-ctx)))))
     (end-root)))
 
 (defn -main [& _args]
