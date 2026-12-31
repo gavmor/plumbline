@@ -2,6 +2,7 @@
   (:include "cstdio")
   (:include "cstdlib")
   (:require [clojure.string :as str]
+            [kit.prof :as prof]
             [plumbline.core.api :as api]
             [plumbline.core.domain-tables :as dt]
             [plumbline.core.experiment :as exp]
@@ -21,6 +22,8 @@
             [plumbline.shell.transport :as tx]))
 
 (defn- exit! [code]
+  (prof/gc-stats!)
+  (prof/shutdown!)
   (cpp/std.fflush cpp/nullptr)
   (cpp/std._Exit (int code)))
 
@@ -1229,12 +1232,12 @@
       (or (nil? cmd) (= cmd "help") (= cmd "--help") (:help opts))
       (usage)
 
-      (= cmd "scenarios") (cmd-scenarios opts)
-      (= cmd "resolve")   (cmd-resolve pos opts token cache-dir)
-      (= cmd "prices")    (cmd-prices opts token cache-dir)
-      (= cmd "sync")      (cmd-sync opts token cache-dir)
-      (= cmd "export")    (cmd-export pos opts token cache-dir)
-      (= cmd "backtest")  (cmd-backtest opts token cache-dir)
+      (= cmd "scenarios") (prof/with-scope "plumbline-cli/scenarios" (cmd-scenarios opts))
+      (= cmd "resolve")   (prof/with-scope "plumbline-cli/resolve" (cmd-resolve pos opts token cache-dir))
+      (= cmd "prices")    (prof/with-scope "plumbline-cli/prices" (cmd-prices opts token cache-dir))
+      (= cmd "sync")      (prof/with-scope "plumbline-cli/sync" (cmd-sync opts token cache-dir))
+      (= cmd "export")    (prof/with-scope "plumbline-cli/export" (cmd-export pos opts token cache-dir))
+      (= cmd "backtest")  (prof/with-scope "plumbline-cli/backtest" (cmd-backtest opts token cache-dir))
 
       :else
       (do (println (str "Unknown command: " cmd))

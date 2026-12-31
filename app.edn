@@ -4,10 +4,10 @@
  [{:name "plumbline-cli"
    :kind :console
    :entry plumbline.cli
-   :capabilities #{:net/http :data/json}}
+   :capabilities #{:net/http :data/json :diag/palanteer}}
   {:name "plumbline-studio"
    :kind :gui
    :entry plumbline.studio
-   :capabilities #{:ui/core :ui/plots :ui/nodes :net/http :data/json}}]
+   :capabilities #{:ui/core :ui/plots :ui/nodes :net/http :data/json :diag/palanteer}}]
  :source-paths ["src"]
  :resource-paths ["resources"]}
