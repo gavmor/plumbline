@@ -1,5 +1,5 @@
 (ns plumbline.studio
-  "Plumbline Studio — Thin immediate-mode shell (`kit.imgui` v0.5.6) over pure
+  "Plumbline Studio — Thin immediate-mode shell (`kit.imgui` v0.5.12) over pure
    domain view-models (`plumbline.core.studio-views`, `plumbline.core.ui-surfaces`)."
   (:include "plot_bridge.hpp")
   (:require [clojure.string :as str]
@@ -1211,7 +1211,7 @@
 
     ;; Navigation tabs (kit.imgui/nav-tabs!)
     (when-let [tab (ui/nav-tabs! "main-tabs" surf/main-nav-tabs (:active-tab st)
-                                 {:sync-id (:sync-tab st)})]
+                                 {:state-atom app-state :sync-id (:sync-tab st)})]
       (swap! app-state assoc :active-tab tab))
     (when (:sync-tab st)
       (swap! app-state assoc :sync-tab nil))))
