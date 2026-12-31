@@ -34,7 +34,7 @@
     (feat-laws-test/run-tests check!)
     (println "==> transport-sm / projection tests")
     (sm-test/run-tests check!)
-    (println "==> ui-facade surface & observation-law tests")
+    (println "==> ui-surfaces domain & view-model tests")
     (ui-test/run-tests check!)
     (println "==> screensaver state & animation tests")
     (ss-test/run-tests check!)

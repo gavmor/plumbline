@@ -6,7 +6,6 @@
    affordances a first-time quantitative trader would expect in Plumbline Studio.
    Failing probes remain tagged :wip to expose UX / discoverability gaps."
   (:require [clojure.string :as str]
-            [kit.test-driver :as td]
             [plumbline.at.facade :as at]))
 
 ;; ============================================================================
@@ -47,52 +46,36 @@
 (defn lookup-instrument!
   "Enters a ticker or ISO-6166 ISIN into the unified toolbar instrument selector."
   [ctx query]
-  (at/type! ctx "Instrument" query)
-  (at/step! ctx 3))
+  (at/lookup-instrument! ctx query))
 
 (defn select-range!
   "Selects a MiFID II candle range preset (e.g. '1d', '5d', '30d', '90d', 'all')
    from the Charts 'Range' selector."
   [ctx range-preset]
-  (at/click! ctx "Range")
-  (at/step! ctx 1)
-  (at/click! ctx range-preset)
-  (at/step! ctx 3))
+  (at/select-combo! ctx "Range" range-preset))
 
 (defn select-venue!
   "Selects a trading venue MIC (e.g. 'XLON', 'XETR', 'SINT') from the 'Venue' selector."
   [ctx mic]
-  (at/click! ctx "Venue")
-  (at/step! ctx 1)
-  (at/click! ctx mic)
-  (at/step! ctx 2))
+  (at/select-combo! ctx "Venue" mic))
 
 (defn select-currency!
   "Selects a candle display/series currency (e.g. 'Auto', 'GBP', 'EUR') from the
    'Currency' selector."
   [ctx currency]
-  (at/click! ctx "Currency")
-  (at/step! ctx 1)
-  (at/click! ctx currency)
-  (at/step! ctx 2))
+  (at/select-combo! ctx "Currency" currency))
 
 (defn configure-backtest-fill-timing!
   "Configures Backtest order execution fill timing ('Next Open' default vs
    legacy 'Same Close' opt-in)."
   [ctx timing-label]
-  (at/click! ctx "Fill Timing")
-  (at/step! ctx 1)
-  (at/click! ctx timing-label)
-  (at/step! ctx 2))
+  (at/select-combo! ctx "Fill Timing" timing-label))
 
 (defn load-local-csv!
   "Loads a user-supplied local CSV/JSONL candle file in Backtest (recovery path
    for unadjusted stock splits)."
   [ctx file-path]
-  (at/type! ctx "CSV / JSONL Path" file-path)
-  (at/step! ctx 1)
-  (at/click! ctx "Load CSV")
-  (at/step! ctx 2))
+  (at/load-local-file! ctx file-path))
 
 (defn visible-warnings
   "Returns visible widgets that look like user-facing warnings, validation errors,

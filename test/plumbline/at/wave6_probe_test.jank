@@ -11,7 +11,7 @@
    is implemented. Running against the current Studio binary is expected to
    report structured :wip-fail (RED) diagnostics with live :visible widgets."
   (:require [clojure.string :as str]
-            [kit.test-driver :as td]
+            [kit.imgui-te :as te]
             [plumbline.at.facade :as at]))
 
 ;; ---------------------------------------------------------------------------
@@ -92,94 +92,65 @@
 ;; Aspirational Domain-Level Helpers (Wave 6 / O9 Trader Language)
 ;; ---------------------------------------------------------------------------
 
-(defn- open-combo-and-pick!
-  "Opens a combo widget by label, captures its live dropdown labels on failure,
-   and clicks the desired option label."
-  [ctx combo-label option-label settle-frames]
-  (at/click! ctx combo-label)
-  (at/step! ctx 1)
-  (let [res (td/click! option-label)]
-    (if (= :ok (first res))
-      (do (at/step! ctx settle-frames)
-          (second res))
-      (let [err-info (second res)
-            vis      (or (:visible err-info) (vec (sort (at/visible-labels ctx))))]
-        ;; Dismiss combo popup by clicking Backtest tab header if possible
-        (td/click! "Backtest")
-        (td/step! 1)
-        (throw (ex-info (str "Combo '" combo-label "' missing option '" option-label "'")
-                        {:kind    :missing-combo-option
-                         :combo   combo-label
-                         :option  option-label
-                         :error   err-info
-                         :visible vis}))))))
-
 (defn select-strategy!
   "Selects a Backtest strategy (e.g. 'orb') from the Strategy selector."
   [ctx strategy-label]
-  (open-combo-and-pick! ctx "Strategy" strategy-label 3))
+  (at/select-combo! ctx "Strategy" strategy-label))
 
 (defn set-or-minutes!
   "Sets the bounded Opening Range window in minutes via the 'OR Min' control."
   [ctx mins]
-  (at/type! ctx "OR Min" (str mins))
-  (at/step! ctx 2))
+  (at/type! ctx "OR Min" (str mins)))
 
 (defn set-min-gap-pct!
   "Sets the minimum overnight gap percentage threshold via 'Min Gap %'."
   [ctx gap-pct]
-  (at/type! ctx "Min Gap %" (str gap-pct))
-  (at/step! ctx 2))
+  (at/type! ctx "Min Gap %" (str gap-pct)))
 
 (defn set-min-rvol!
   "Sets the minimum intraday relative volume threshold via 'Min RVOL'."
   [ctx rvol]
-  (at/type! ctx "Min RVOL" (str rvol))
-  (at/step! ctx 2))
+  (at/type! ctx "Min RVOL" (str rvol)))
 
 (defn select-structural-stop!
   "Selects an ORB structural stop ('OR Low' or 'OR Mid') inside Risk Core."
   [ctx stop-label]
-  (open-combo-and-pick! ctx "Stop" stop-label 3))
+  (at/select-combo! ctx "Stop" stop-label))
 
 (defn open-column-cruncher!
   "Switches Backtest Lower View to 'Column Cruncher (O9)'."
   [ctx]
-  (open-combo-and-pick! ctx "Lower View" "Column Cruncher (O9)" 3))
+  (at/select-combo! ctx "Lower View" "Column Cruncher (O9)"))
 
 (defn select-crunch-column!
   "Selects a feature column inside Column Cruncher (O9)."
   [ctx col-label]
-  (open-combo-and-pick! ctx "Column" col-label 2))
+  (at/select-combo! ctx "Column" col-label))
 
 (defn select-crunch-buckets!
   "Selects bucket count inside Column Cruncher (O9)."
   [ctx bucket-label]
-  (open-combo-and-pick! ctx "Buckets" bucket-label 2))
+  (at/select-combo! ctx "Buckets" bucket-label))
 
 (defn exclude-worst-bucket!
   "Clicks 'Exclude Worst' in Column Cruncher (O9) to preview tail pruning."
   [ctx]
-  (at/click! ctx "Exclude Worst")
-  (at/step! ctx 3))
+  (at/click! ctx "Exclude Worst"))
 
 (defn keep-top-bucket!
   "Clicks 'Keep Top' in Column Cruncher (O9) to preview top-regime filtering."
   [ctx]
-  (at/click! ctx "Keep Top")
-  (at/step! ctx 3))
+  (at/click! ctx "Keep Top"))
 
 (defn verify-crunch-filter!
   "Clicks 'Verify Filter' in Column Cruncher (O9) for Shortcut-vs-Reality Diff."
   [ctx]
-  (at/click! ctx "Verify Filter")
-  (at/step! ctx 3))
+  (at/click! ctx "Verify Filter"))
 
 (defn clear-crunch-filter!
   "Clicks 'Clear Filter' in Column Cruncher (O9) to reset active filter preview."
   [ctx]
-  (at/click! ctx "Clear Filter")
-  (at/step! ctx 2))
+  (at/click! ctx "Clear Filter"))
 
 (defn has-label-matching?
   "True if any visible widget label contains at least one case-insensitive needle."
@@ -527,8 +498,7 @@
                                              "disabled" "0 valid" "cannot prune"])
                    "Expected clear visible explanation why filter actions are disabled on degenerate column")
                   ;; Also check that clicking Exclude Worst does NOT crash or produce NaN
-                  (td/click! "Exclude Worst")
-                  (td/step! 2)
+                  (te/click! "**/Exclude Worst")
                   (assert-affordance!
                    ctx
                    (not (has-label-matching? ctx ["nan" "inf" "crash" "exception"]))
@@ -543,7 +513,7 @@
   (reset! probe-results [])
   (println "======================================================================")
   (println " Wave 6 (O9) GOOS Blind Acceptance Probes (:wip)")
-  (println " Target: Plumbline Studio (test-driver :null backend)")
+  (println " Target: Plumbline Studio (imgui-test-engine :null backend)")
   (println "======================================================================")
 
   (probe-1-orb-strategy-and-controls!)

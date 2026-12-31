@@ -1,8 +1,7 @@
 (ns plumbline.core.ui-surfaces-test
-  "Observation-law and structural contract tests for plumbline.core.ui-surfaces
-   using kit.ui-facade/check-surface, check-descriptor, and simulate-select."
-  (:require [kit.ui-facade :as facade]
-            [plumbline.core.transport-sm :as sm]
+  "Pure unit tests for plumbline.core.ui-surfaces domain/UI-model helpers,
+   O6 Risk Core 1:1 EDN projections, disabled-reason guardrails, and O8/O9 models."
+  (:require [plumbline.core.transport-sm :as sm]
             [plumbline.core.ui-surfaces :as surf]))
 
 (def base-state
@@ -38,79 +37,72 @@
    :tx               (sm/initial-state)})
 
 (defn run-tests [check!]
-  ;; 1. Navigation tabs obey :mode invariants (never carry :cmd)
-  (let [tabs (surf/main-nav-tabs base-state)]
-    (check! "main-nav-tabs count = 4" 4 (count tabs))
-    (check! "main-nav-tabs valid descriptors" [] (facade/check-surface tabs))
-    (check! "tabs simulate to nil (never domain cmd)"
-            [nil nil nil nil]
-            (mapv #(facade/simulate-select % true) tabs)))
+  ;; 1. Navigation tabs & pure label/value converters
+  (check! "main-nav-tabs defines 4 Studio tabs"
+          [[:explorer "Explorer"]
+           [:charts   "Charts"]
+           [:tape     "Tape"]
+           [:backtest "Backtest"]]
+          surf/main-nav-tabs)
+  (check! "fill-timing label roundtrip"
+          ["Next Open" "Same Close (Legacy)" :next-open :same-close]
+          [(surf/fill-timing->label :next-open)
+           (surf/fill-timing->label :same-close)
+           (surf/label->fill-timing "Next Open")
+           (surf/label->fill-timing "Same Close (Legacy)")])
+  (check! "currency-mode label roundtrip"
+          ["Auto" "EUR" [:auto-dominant] [:explicit :EUR]]
+          [(surf/currency-mode->label [:auto-dominant])
+           (surf/currency-mode->label [:explicit :EUR])
+           (surf/label->currency-mode "Auto")
+           (surf/label->currency-mode "EUR")])
+  (check! "leak-reel label->key mapping"
+          [:all :worst-mae :round-trippers :stopped-then-ran :ambiguous]
+          (mapv surf/label->leak-reel-key
+                ["All" "Worst MAE" "Round-Trippers" "Stopped-Then-Ran" "Ambiguous"]))
 
-  ;; 2. Every surface passes facade/check-surface across representative states
-  (let [error-tx (assoc-in (sm/initial-state) [:slots :candles]
-                           {:status :error :error "HTTP 500" :mode :live})
-        states   [["default" base-state]
-                  ["token-open+error" (assoc base-state :token "tok" :show-token-box? true :tx error-tx :dark? true)]
-                  ["local-csv+no-bt" (assoc base-state :data-source :local :bt-result nil
-                                            :selected-inst "DE0001102580" :fill-timing :same-close
-                                            :currency-mode [:explicit :EUR])]]]
-    (doseq [[label st] states]
-      (check! (str "top-bar-surface valid (" label ")")
-              [] (facade/check-surface (surf/top-bar-surface st)))
-      (check! (str "instrument-bar-surface valid (" label ")")
-              [] (facade/check-surface (surf/instrument-bar-surface st)))
-      (check! (str "charts-toolbar-surface valid (" label ")")
-              [] (facade/check-surface (surf/charts-toolbar-surface st ["XETR" "XPAR"] ["Auto" "EUR" "GBP"])))
-      (check! (str "tape-toolbar-surface valid (" label ")")
-              [] (facade/check-surface (surf/tape-toolbar-surface st ["XETR" "XPAR"] ["ALL" "XETA" "XEMA"] ["Auto" "EUR"]
-                                                                  {:total 126 :block-count 6})))
-      (check! (str "backtest-controls-surface valid (" label ")")
-              [] (facade/check-surface (surf/backtest-controls-surface st)))
-      (check! (str "screensaver-hud-surface valid (" label ")")
-              [] (facade/check-surface (surf/screensaver-hud-surface st)))
-      (check! (str "error-modal-surface valid (" label ")")
-              [] (facade/check-surface (surf/error-modal-surface st)))))
+  ;; 2. Top bar, instrument bar, charts toolbar, and tape toolbar view-models
+  (let [error-tx   (assoc-in (sm/initial-state) [:slots :candles]
+                             {:status :error :error "HTTP 500" :mode :live})
+        top-def    (surf/top-bar-model base-state)
+        top-err    (surf/top-bar-model (assoc base-state :token "tok" :show-token-box? true :tx error-tx :dark? true))
+        inst-m     (surf/instrument-bar-model base-state)
+        charts-m   (surf/charts-toolbar-model base-state ["XETR" "XPAR"] ["Auto" "EUR" "GBP"])
+        tape-pop   (surf/tape-toolbar-model base-state ["XETR" "XPAR"] ["ALL" "XETA" "XEMA"] ["Auto" "EUR"]
+                                            {:total 126 :block-count 6})
+        tape-empty (surf/tape-toolbar-model base-state ["SINT"] ["ALL"] ["Auto"]
+                                            {:total 0 :block-count 0})]
+    (check! "top-bar default labels"
+            ["API Token" "Dark" :sample]
+            [(:token-btn-label top-def) (:theme-btn-label top-def) (get-in top-def [:badge-info :kind])])
+    (check! "top-bar token-open + dark + error"
+            ["Hide Token" "Light" :error true]
+            [(:token-btn-label top-err) (:theme-btn-label top-err)
+             (get-in top-err [:badge-info :kind]) (:show-token-box? top-err)])
+    (check! "instrument-bar default selection"
+            ["DE0007164600 (SAP)" "EUR"]
+            [(:preset-cur inst-m) (:base-cur inst-m)])
+    (check! "charts-toolbar defaults"
+            ["XETR" "Auto" "5m" "1d"]
+            [(:mic-cur charts-m) (:ccy-cur charts-m) (:interval-cur charts-m) (:range-cur charts-m)])
+    (check! "populated tape enables Next Block and Export CSV"
+            [nil nil]
+            [(:next-block-disabled tape-pop) (:export-csv-disabled tape-pop)])
+    (check! "empty tape disables Next Block and Export CSV with explicit reasons"
+            [true true]
+            [(string? (:next-block-disabled tape-empty))
+             (string? (:export-csv-disabled tape-empty))]))
 
-  ;; 3. Observation laws via simulate-select
-  (let [bt-no-res  (surf/backtest-controls-surface (assoc base-state :bt-result nil))
-        save-dis   (surf/control-by-id bt-no-res :bt-save-edn)
-        fast-desc  (surf/control-by-id bt-no-res :bt-fast-win)
-        ft-desc    (surf/control-by-id bt-no-res :bt-fill-timing)
-        tape-empty (surf/tape-toolbar-surface base-state ["SINT"] ["ALL"] ["Auto"]
-                                              {:total 0 :block-count 0})
-        tape-blk   (surf/control-by-id tape-empty :tape-next-block)
-        tape-exp   (surf/control-by-id tape-empty :tape-export-csv)]
-    (check! "disabled Save Result EDN carries :disabled-reason"
-            true (string? (:disabled-reason save-dis)))
-    (check! "disabled Save Result EDN simulates to nil"
-            nil (facade/simulate-select save-dis nil))
-    (check! "disabled Next Block on zero blocks simulates to nil"
-            nil (facade/simulate-select tape-blk nil))
-    (check! "disabled Export Tape CSV on empty tape simulates to nil"
-            nil (facade/simulate-select tape-exp nil))
-    (check! "bounded-numeric clamps out-of-range Ctrl+Click value"
-            {:cmd {:type :studio/set-param :key :fast-win} :value 30.0}
-            (facade/simulate-select fast-desc 999.0))
-    (check! "selection rejects option outside closed options"
-            nil (facade/simulate-select ft-desc "Invented Timing"))
-    (check! "selection emits cmd on valid new option"
-            {:type :studio/select-fill-timing}
-            (facade/simulate-select ft-desc "Same Close (Legacy)")))
+  ;; 3. Backtest controls clamping & disabled Save Result EDN when no bt-result
+  (let [bt-no-res (surf/backtest-controls-model (assoc base-state :bt-result nil :fast-win 999.0 :bt-mc-trials 50000.0))
+        bt-ok     (surf/backtest-controls-model base-state)]
+    (check! "disabled Save Result EDN carries explicit reason when :bt-result is nil"
+            [true nil]
+            [(string? (:save-edn-disabled bt-no-res)) (:save-edn-disabled bt-ok)])
+    (check! "fast-win clamps out-of-range value to 30.0" 30.0 (:fast-win bt-no-res))
+    (check! "O8 MC Trials clamps out-of-range value to 2000.0" 2000.0 (:mc-trials bt-no-res)))
 
-  ;; 4. ImGui label binding preserves visible label + unique ##id
-  (let [inst-surf (surf/instrument-bar-surface base-state)
-        go-desc   (surf/control-by-id inst-surf :inst-go)
-        isin-desc (surf/control-by-id inst-surf :inst-isin)
-        top-surf  (surf/top-bar-surface base-state)
-        ss-desc   (surf/control-by-id top-surf :top-screensaver)
-        hud-surf  (surf/screensaver-hud-surface base-state)
-        exit-desc (surf/control-by-id hud-surf :screensaver-exit)]
-    (check! "Go button binds ##inst-go" "Go##inst-go" (facade/imgui-label go-desc))
-    (check! "Instrument input binds ##inst-isin" "Instrument##inst-isin" (facade/imgui-label isin-desc))
-    (check! "Screensaver button binds ##top-screensaver" "Screensaver##top-screensaver" (facade/imgui-label ss-desc))
-    (check! "Exit Screensaver button binds ##screensaver-exit" "Exit Screensaver##screensaver-exit" (facade/imgui-label exit-desc)))
-
-  ;; 5. Wave 3 (O6) Risk Core drawer variants, 1:1 EDN parity, summary pill, and survival KPI rows
+  ;; 4. Wave 3 (O6) Risk Core drawer variants, 1:1 EDN parity, summary pill, and survival KPI rows
   (let [st-phantom (assoc base-state
                           :risk-drawer-open? true
                           :risk-stop-kind "None"
@@ -124,27 +116,22 @@
                           :risk-stop-kind "ATR"
                           :risk-stop-val 2.5
                           :risk-eval-mode "EOD Close")
-        s-closed   (surf/backtest-controls-surface base-state)
-        s-phantom  (surf/backtest-controls-surface st-phantom)
-        s-atr      (surf/backtest-controls-surface st-atr)
+        rm-closed  (surf/risk-drawer-model base-state)
+        rm-phantom (surf/risk-drawer-model st-phantom)
+        rm-atr     (surf/risk-drawer-model st-atr)
         r-phantom  (surf/studio-state->risk-map st-phantom)
         r-atr      (surf/studio-state->risk-map st-atr)
         rows-zero  (sm/project-survival-kpi-rows {:total-return-pct 0.0 :max-drawdown-pct 0.0
                                                   :max-consec-losses 0 :pct-bars-underwater 0.0
                                                   :trade-count 0 :closed-trade-count 0}
                                                  {:gap-through-stops 0 :worst-r nil})]
-    (check! "O6 Risk Core drawer open (phantom) passes facade/check-surface" [] (facade/check-surface s-phantom))
-    (check! "O6 Risk Core drawer open (ATR EOD) passes facade/check-surface" [] (facade/check-surface s-atr))
-    (check! "O6 Risk Core closed hides active risk variant controls" nil (surf/control-by-id s-closed :bt-risk-stop-kind))
-    (check! "O6 Phantom mode exposes :bt-risk-phantom-atr and hides :bt-risk-stop-val"
-            [true nil]
-            [(some? (surf/control-by-id s-phantom :bt-risk-phantom-atr))
-             (surf/control-by-id s-phantom :bt-risk-stop-val)])
-    (check! "O6 ATR mode exposes :bt-risk-stop-val + :bt-risk-eval-mode and hides :bt-risk-phantom-atr"
-            [true true nil]
-            [(some? (surf/control-by-id s-atr :bt-risk-stop-val))
-             (some? (surf/control-by-id s-atr :bt-risk-eval-mode))
-             (surf/control-by-id s-atr :bt-risk-phantom-atr)])
+    (check! "O6 Risk Core closed flag" false (:open? rm-closed))
+    (check! "O6 Phantom mode shows phantom ATR and hides stop val"
+            [true true false]
+            [(:open? rm-phantom) (:show-phantom-atr? rm-phantom) (:stop-needs-val? rm-phantom)])
+    (check! "O6 ATR mode shows stop val + eval mode and hides phantom ATR"
+            [true true false "Stop ATR x"]
+            [(:stop-needs-val? rm-atr) (:stop-on? rm-atr) (:show-phantom-atr? rm-atr) (:stop-val-label rm-atr)])
     (check! "O6 studio-state->risk-map projects phantom sizing + XETR EOD flat"
             {:stop [:none]
              :target [:r-mult 2.0]
@@ -167,44 +154,39 @@
              (:value (second (:row1 rows-zero)))
              (:value (second (:row2 rows-zero)))])
 
-    ;; 6. Wave 5 (O8) Validation surface controls & observation laws
-    (let [s-o8     (surf/backtest-controls-surface (assoc base-state :bt-lower-view "Validation (O8)"))
-          lv-desc  (surf/control-by-id s-o8 :bt-lower-view)
-          sub-desc (surf/control-by-id s-o8 :bt-o8-subview)
-          mc-desc  (surf/control-by-id s-o8 :bt-mc-trials)]
-      (check! "O8 backtest-controls-surface passes facade/check-surface" [] (facade/check-surface s-o8))
-      (check! "O8 Lower View includes Validation (O8)" true (boolean (some #(= "Validation (O8)" %) (:options lv-desc))))
-      (check! "O8 Sub-View exposes 4 views" 4 (count (:options sub-desc)))
-      (check! "O8 MC Trials bounded-numeric clamps out-of-range input"
-              {:cmd {:type :studio/set-o8 :key :bt-mc-trials} :value 2000.0}
-              (facade/simulate-select mc-desc 50000.0)))
+    ;; 5. Wave 5 (O8) Validation options
+    (check! "O8 Lower View includes Validation (O8)"
+            true (boolean (some #(= "Validation (O8)" %) surf/bt-lower-view-options)))
+    (check! "O8 Sub-View exposes 4 views" 4 (count surf/bt-o8-subview-options))
 
-    ;; 7. Wave 6 (O9) ORB strategy controls, OR Low/Mid stops, and Column Cruncher (O9) surface
-    (let [st-orb   (assoc base-state
-                          :strategy "orb"
-                          :risk-drawer-open? true
-                          :risk-stop-kind "OR Low"
-                          :risk-sizing-kind "Risk % (1R)"
-                          :bt-lower-view "Column Cruncher (O9)")
-          s-orb    (surf/backtest-controls-surface st-orb)
-          r-orb    (surf/studio-state->risk-map st-orb)
-          cs-ok    (surf/cruncher-toolbar-surface st-orb {:ok? true :has-filter? true})
-          cs-dis   (surf/cruncher-toolbar-surface st-orb {:ok? false :has-filter? false
-                                                          :disabled-reason "Insufficient Buckets (all-values-missing)"})]
-      (check! "O9 ORB + OR Low backtest-controls-surface passes facade/check-surface" [] (facade/check-surface s-orb))
-      (check! "O9 OR Low hides both :bt-risk-stop-val and :bt-risk-phantom-atr"
-              [nil nil true]
-              [(surf/control-by-id s-orb :bt-risk-stop-val)
-               (surf/control-by-id s-orb :bt-risk-phantom-atr)
-               (some? (surf/control-by-id s-orb :bt-or-minutes))])
+    ;; 6. Wave 6 (O9) ORB strategy, OR Low/Mid structural stops, and Column Cruncher toolbar model
+    (let [st-orb  (assoc base-state
+                         :strategy "orb"
+                         :risk-drawer-open? true
+                         :risk-stop-kind "OR Low"
+                         :risk-sizing-kind "Risk % (1R)"
+                         :bt-lower-view "Column Cruncher (O9)")
+          cm-orb  (surf/backtest-controls-model st-orb)
+          rm-orb  (:risk cm-orb)
+          r-orb   (surf/studio-state->risk-map st-orb)
+          ct-ok   (surf/cruncher-toolbar-model st-orb {:ok? true :has-filter? true})
+          ct-dis  (surf/cruncher-toolbar-model st-orb {:ok? false :has-filter? false
+                                                       :disabled-reason "Insufficient Buckets (all-values-missing)"})]
+      (check! "O9 ORB + OR Low hides numeric stop-val and phantom ATR"
+              [true false false true]
+              [(:orb? cm-orb) (:stop-needs-val? rm-orb) (:show-phantom-atr? rm-orb) (:stop-on? rm-orb)])
       (check! "O9 studio-state->risk-map projects [:or-low] without phantom"
               [[:or-low] nil]
               [(:stop r-orb) (get-in r-orb [:sizing 2 :phantom])])
       (check! "O9 risk-summary-pill shows OR Low (HL) and DoF 1"
               true (and (boolean (re-find #"OR Low \(HL\)" (surf/risk-summary-pill st-orb)))
                         (boolean (re-find #"DoF 1" (surf/risk-summary-pill st-orb)))))
-      (check! "O9 cruncher-toolbar-surface (enabled) passes facade/check-surface" [] (facade/check-surface cs-ok))
-      (check! "O9 cruncher-toolbar-surface (disabled) passes facade/check-surface & disables Exclude Worst"
-              [[] nil]
-              [(facade/check-surface cs-dis)
-               (facade/simulate-select (surf/control-by-id cs-dis :o9-exclude-worst) nil)]))))
+      (check! "O9 cruncher-toolbar-model (enabled) enables all actions"
+              [nil nil nil nil]
+              [(:exclude-worst-disabled ct-ok)
+               (:keep-top-disabled ct-ok)
+               (:verify-filter-disabled ct-ok)
+               (:clear-filter-disabled ct-ok)])
+      (check! "O9 cruncher-toolbar-model (disabled) carries explicit disabled reason"
+              "Insufficient Buckets (all-values-missing)"
+              (:exclude-worst-disabled ct-dis)))))
