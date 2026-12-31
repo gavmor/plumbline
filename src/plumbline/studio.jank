@@ -5,6 +5,7 @@
   (:require [clojure.string :as str]
             [kit.diag :as diag]
             [kit.imgui :as ui]
+            [kit.prof :as prof]
             [plumbline.core.api :as api]
             [plumbline.core.backtest :as bt]
             [plumbline.core.excursion-views :as excv]
@@ -2238,25 +2239,34 @@
 ;; ---------- Sokol Frame Callback ----------
 
 (defn draw-frame! []
-  (ensure-initialized!)
-  (tick-transport!)
+  (prof/with-scope "plumbline/ensure-initialized!"
+    (ensure-initialized!))
+  (prof/with-scope "plumbline/tick-transport!"
+    (tick-transport!))
   (let [st @app-state]
     (ui/with-root! "Plumbline Studio"
       (fn []
         (if (get-in st [:screensaver :active?])
-          (render-screensaver! st)
+          (prof/with-scope "plumbline/render-screensaver!"
+            (render-screensaver! st))
           (do
-            (render-studio-header! st)
+            (prof/with-scope "plumbline/render-studio-header!"
+              (render-studio-header! st))
             (when (= :backtest (:active-tab @app-state))
-              (ensure-backtest!))
+              (prof/with-scope "plumbline/ensure-backtest!"
+                (ensure-backtest!)))
             (let [st'      @app-state
                   tab      (:active-tab st')
                   data-f   (get tab-data-builders tab (:explorer tab-data-builders))
                   render-f (get tab-renderers tab render-explorer-tab!)
-                  data     (data-f st')
+                  data     (prof/with-scope "plumbline/build-tab-data"
+                             (data-f st'))
                   layout   {:avail-w (content-avail-x)
                             :avail-h (content-avail-y)}]
-              (render-f st' data layout))))))))
+              (when-let [cs (:candle-series data)]
+                (prof/data! "plumbline_candles##count" (count (:candles cs))))
+              (prof/with-scope "plumbline/render-tab!"
+                (render-f st' data layout)))))))))
 
 (defn -main [& _args]
   (println "plumbline.studio loaded; GUI entry is cpp/gui_main.cpp"))
