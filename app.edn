@@ -1,5 +1,5 @@
 {:app/name "plumbline"
- :kit/version "0.6.0"
+ :kit/version "0.6.1"
  :binaries
  [{:name "plumbline-cli"
    :kind :console
