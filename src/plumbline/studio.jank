@@ -1,5 +1,5 @@
 (ns plumbline.studio
-  "Plumbline Studio — Thin immediate-mode shell (`kit.imgui` v0.5.12) over pure
+  "Plumbline Studio -- Thin immediate-mode shell (`kit.imgui`) over pure
    domain view-models (`plumbline.core.studio-views`, `plumbline.core.ui-surfaces`)."
   (:include "plot_bridge.hpp")
   (:require [clojure.string :as str]
@@ -142,6 +142,24 @@
 (def o9-verify-filter-cache (atom nil))
 (def tape-view-cache (atom {:tp nil :seg nil :min-sz nil :val nil}))
 (def screensaver-playlist-cache (atom nil))
+(def ^:private sample-instruments-cache (atom nil))
+(def ^:private resolved-instrument-cache (atom nil))
+(def ^:private header-models-cache (atom nil))
+(def ^:private tab-data-cache (atom nil))
+
+(defn- memo1! [cache-atom key compute-fn]
+  (let [cur @cache-atom]
+    (if (and cur (= key (:key cur)))
+      (:val cur)
+      (let [v (compute-fn)]
+        (reset! cache-atom {:key key :val v})
+        v))))
+
+(defn- cached-sample-instruments []
+  (or @sample-instruments-cache
+      (let [insts (sample/load-sample-instruments)]
+        (reset! sample-instruments-cache insts)
+        insts)))
 
 (defn- apply-theme! [dark?]
   (if dark?
@@ -182,36 +200,39 @@
     []))
 
 (defn- resolve-current-instrument
-  "Resolves current tagged :plumbline/instrument plus any :venue-derived-isin warning."
+  "Resolves current tagged :plumbline/instrument plus any :venue-derived-isin warning (1-slot cached)."
   [st]
-  (let [cur-isin   (views/selected-isin st)
-        insts      (sample/load-sample-instruments)
-        sample-hit (first (filter #(= cur-isin (m/instrument-isin %)) insts))
-        slot-info  (get-in st [:tx :slots :resolve-isin])
-        slot-inst  (:data slot-info)
-        not-found? (or (some? (:error slot-info)) (= :not-found (:status slot-info)))
-        mq         (filter #(= cur-isin (:isin %))
-                           (or (get-in st [:tx :slots :mifid-quotes :data :valid]) []))
-        mq-venues  (vec (distinct (map :mic mq)))]
-    (cond
-      (and (m/instrument? slot-inst) (= cur-isin (m/instrument-isin slot-inst)))
-      {:instrument slot-inst :warnings []}
+  (let [cur-isin  (views/selected-isin st)
+        slot-info (get-in st [:tx :slots :resolve-isin])
+        mq-valid  (or (get-in st [:tx :slots :mifid-quotes :data :valid]) [])]
+    (memo1! resolved-instrument-cache
+            [cur-isin slot-info mq-valid]
+            (fn []
+              (let [insts      (cached-sample-instruments)
+                    sample-hit (first (filter #(= cur-isin (m/instrument-isin %)) insts))
+                    slot-inst  (:data slot-info)
+                    not-found? (or (some? (:error slot-info)) (= :not-found (:status slot-info)))
+                    mq         (filter #(= cur-isin (:isin %)) mq-valid)
+                    mq-venues  (vec (distinct (map :mic mq)))]
+                (cond
+                  (and (m/instrument? slot-inst) (= cur-isin (m/instrument-isin slot-inst)))
+                  {:instrument slot-inst :warnings []}
 
-      (and not-found? (seq mq-venues))
-      (r/reither (constantly {:instrument (or sample-hit (first insts)) :warnings []})
-                 identity
-                 (api/decode-isin-resolve cur-isin {:status :not-found} mq-venues))
+                  (and not-found? (seq mq-venues))
+                  (r/reither (constantly {:instrument (or sample-hit (first insts)) :warnings []})
+                             identity
+                             (api/decode-isin-resolve cur-isin {:status :not-found} mq-venues))
 
-      sample-hit
-      {:instrument sample-hit :warnings []}
+                  sample-hit
+                  {:instrument sample-hit :warnings []}
 
-      (seq mq-venues)
-      (r/reither (constantly {:instrument (first insts) :warnings []})
-                 identity
-                 (api/decode-isin-resolve cur-isin {:status :not-found} mq-venues))
+                  (seq mq-venues)
+                  (r/reither (constantly {:instrument (first insts) :warnings []})
+                             identity
+                             (api/decode-isin-resolve cur-isin {:status :not-found} mq-venues))
 
-      :else
-      {:instrument (first insts) :warnings []})))
+                  :else
+                  {:instrument (first insts) :warnings []}))))))
 
 (defn- collect-active-warnings [st]
   (let [cs       (current-candle-series st)
@@ -1137,11 +1158,17 @@
           (ui/close-current-popup!))))))
 
 (defn- render-studio-header! [st]
-  (let [{:keys [badge-info error-tooltip dark? show-token-box? token
-                token-btn-label theme-btn-label telemetry-str]}
-        (surf/top-bar-model st)
-        {:keys [inst-input inst-input-err preset-cur base-cur]}
-        (surf/instrument-bar-model st)]
+  (let [{:keys [top-bar inst-bar]}
+        (memo1! header-models-cache
+                [(:token st) (:tx st) (:dark? st) (:show-token-box? st)
+                 (:inst-input st) (:inst-input-err st)
+                 (:selected-inst st) (:base-ccy st)]
+                (fn []
+                  {:top-bar  (surf/top-bar-model st)
+                   :inst-bar (surf/instrument-bar-model st)}))
+        {:keys [badge-info error-tooltip dark? show-token-box? token
+                token-btn-label theme-btn-label telemetry-str]} top-bar
+        {:keys [inst-input inst-input-err preset-cur base-cur]} inst-bar]
     ;; Top status bar
     (ui/with-bold-font! #(ui/text! "PLUMBLINE STUDIO"))
     (ui/same-line!)
@@ -2238,6 +2265,40 @@
 
 ;; ---------- Sokol Frame Callback ----------
 
+(defn- tab-data-cache-key [tab st]
+  (case tab
+    :explorer
+    [:explorer (:selected-inst st)
+     (get-in st [:tx :slots :resolve-isin])
+     (get-in st [:tx :slots :mifid-quotes :data :valid])]
+
+    :charts
+    [:charts (:selected-inst st) (:data-source st) (:local-candle-series st)
+     (get-in st [:tx :slots :resolve-isin])
+     (get-in st [:tx :slots :mifid-quotes :data :valid])
+     (get-in st [:tx :slots :candles :data])
+     (get-in st [:tx :slots :trades :data])]
+
+    :tape
+    [:tape (:selected-inst st) (:tape-segment st) (:tape-min-size st)
+     (:tape-currency-mode st)
+     (get-in st [:tx :slots :resolve-isin])
+     (get-in st [:tx :slots :mifid-quotes :data :valid])
+     (get-in st [:tx :slots :trades :data])]
+
+    :backtest
+    (let [lv (or (:bt-lower-view st) "Drawdown")]
+      [:backtest (:selected-inst st) (:data-source st) (:local-candle-series st)
+       (:bt-result st) lv (:bt-o8-subview st) (:o9-crunch-buckets st)
+       (:fill-timing st)
+       (get-in st [:tx :slots :candles :data])
+       (get-in st [:tx :slots :resolve-isin])
+       (get-in st [:tx :slots :mifid-quotes :data :valid])
+       (when (= "Stop Ablation" lv)
+         [(studio-bt-spec st) (get-in st [:tx :slots :fx :data :valid])])])
+
+    [tab st]))
+
 (defn draw-frame! []
   (prof/with-scope "plumbline/ensure-initialized!"
     (ensure-initialized!))
@@ -2260,7 +2321,9 @@
                   data-f   (get tab-data-builders tab (:explorer tab-data-builders))
                   render-f (get tab-renderers tab render-explorer-tab!)
                   data     (prof/with-scope "plumbline/build-tab-data"
-                             (data-f st'))
+                             (memo1! tab-data-cache
+                                     (tab-data-cache-key tab st')
+                                     #(data-f st')))
                   layout   {:avail-w (content-avail-x)
                             :avail-h (content-avail-y)}]
               (when-let [cs (:candle-series data)]
