@@ -2,7 +2,7 @@
 
 **Plumbline Studio** (`plumbline-studio.com`) and **Plumbline CLI** (`plumbline-cli.com`) — a single-file portable Cosmopolitan APE desktop workbench (native Dear ImGui + ImPlot + imnodes) and headless CLI for EU/UK market research, MiFID II tape forensics, and causal quantitative backtesting.
 
-Built on [`gavmor/cljn-cosmo`](https://github.com/gavmor/cljn-cosmo) (kit `0.4.7`, including `kit.scenarios`, `kit.ui-facade`, `kit.ui-components`, `kit.diag`, `kit.result`, `kit.net`, `kit.time`, and `:ui/test-driver`), with built-in adapters for the four free [Sparcero](https://sparcero.com) market data APIs ([HN #50987780](https://news.ycombinator.com/item?id=50987780)):
+Built on [`gavmor/cljn-cosmo`](https://github.com/gavmor/cljn-cosmo) (kit `0.6.0`, including `kit.scenarios`, `kit.ui-facade`, `kit.ui-components`, `kit.diag`, `kit.result`, `kit.net`, `kit.time`, and `:ui/test-driver`), with built-in adapters for the four free [Sparcero](https://sparcero.com) market data APIs ([HN #50987780](https://news.ycombinator.com/item?id=50987780)):
 
 - **EU & UK MiFID II Post-Trade** — 38 venues, 15m delayed, 15.5-month intraday candles (`1d`/`5d`/`30d`/`90d`/`all`), virtualized microsecond transaction tapes (`ImGuiListClipper`, `XETA`/`XEMA` segments, `XLON` string-number coercion, institutional block-jump), EOD
 - **US Equities (IEX)** — midquotes, intraday candles, daily `.jsonl` OHLCV history since 2016 (with heuristic split-cliff advisory detection)
@@ -129,11 +129,11 @@ One-click Light/Dark palette switch synced across Dear ImGui, ImPlot, and imnode
 
 ```sh
 # 1. Run UI facade gate + 379 host jank unit/law/scenario tests
-lein cosmo check-ui-facade . src
+/path/to/cljn-cosmo/bin/cosmo check-ui-facade . src
 jank --module-path src:test:/path/to/cljn-cosmo/src run-main plumbline.test-runner
 
-# 2. Build both fat APE binaries (x86_64 + aarch64) via cljn-cosmo v0.4.7
-lein cosmo build .
+# 2. Build both fat APE binaries (x86_64 + aarch64) via cljn-cosmo v0.6.0 (no Java/Leiningen)
+/path/to/cljn-cosmo/bin/cosmo build .
 
 # 3. CLI commands (offline sample mode)
 sh ./target/plumbline-cli.com scenarios

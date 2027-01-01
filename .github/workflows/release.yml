@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@v0.5.12
+    uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@v0.6.0
     with:
       artifact-name: plumbline-apes
       test-command: |
@@ -63,7 +63,6 @@ jobs:
       SEQUENTIAL: "1"
       JOBS: "2"
       JANK_COSMO_OPT: "-Os"
-      MISE_DISABLE_TOOLS: "leiningen"
     steps:
       - name: Checkout app
         uses: actions/checkout@v4
@@ -86,13 +85,6 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libstdc++-14-dev gcc-14 g++-14 libxml2
-      - name: Install Leiningen 2.11.2
-        run: |
-          mkdir -p "$HOME/.lein/self-installs"
-          curl -fsSL --retry 3 https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o /tmp/lein
-          sudo install -m 0755 /tmp/lein /usr/local/bin/lein
-          curl -fsSL --retry 3 https://github.com/technomancy/leiningen/releases/download/2.11.2/leiningen-2.11.2-standalone.jar \
-            -o "$HOME/.lein/self-installs/leiningen-2.11.2-standalone.jar"
       - name: Install mise + kit toolchain
         uses: jdx/mise-action@v2
         with:
@@ -100,11 +92,6 @@ jobs:
           cache: true
           cache_key_prefix: mise-v1
           working_directory: kit
-      - name: Install lein-cosmo plugin
-        working-directory: kit/lein-cosmo
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/kit/target/tmp"
-          mise exec -- lein install
       - name: Cache prebuilt kit artifacts
         uses: actions/cache@v4
         with:
@@ -114,7 +101,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/target/obj-plumbline-studio-te
-          key: kit-gui-te-obj-${{ steps.kit.outputs.ref }}-${{ hashFiles('kit/cpp/**', 'kit/lein-cosmo/src/leiningen/cosmo/build.clj', 'app/app.edn') }}
+          key: kit-gui-te-obj-${{ steps.kit.outputs.ref }}-${{ hashFiles('kit/cpp/**', 'kit/tools/cosmo/build.jank', 'app/app.edn') }}
       - name: Build plumbline-studio-te.com (:ui/imgui-test-engine)
         working-directory: kit
         run: |
@@ -134,7 +121,7 @@ jobs:
            :resource-paths ["resources"]}
           EOF
           trap 'git -C "$GITHUB_WORKSPACE/app" checkout -- app.edn' EXIT
-          KIT_ARCH=x86_64 mise exec -- lein cosmo build "$GITHUB_WORKSPACE/app"
+          KIT_ARCH=x86_64 ./bin/cosmo build "$GITHUB_WORKSPACE/app"
       - name: Run Studio GOOS acceptance tests (null backend)
         working-directory: app
         env:
